@@ -1,15 +1,10 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import GeminiAccessibility
 
 let nodeAttributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
                       kAXDescriptionAttribute, kAXValueAttribute, kAXIdentifierAttribute]
-
-func readAttribute(_ element: AXUIElement, _ attribute: String) -> (AXError, CFTypeRef?) {
-    var value: CFTypeRef?
-    let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-    return (status, value)
-}
 
 func describeRead(_ status: AXError, _ value: CFTypeRef?) -> String {
     switch status {
@@ -91,15 +86,14 @@ for seconds in stride(from: 5, through: 1, by: -1) {
     Thread.sleep(forTimeInterval: 1)
 }
 
-let targetBundleID = "com.google.GeminiMacOS"
-let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID)
+let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
     .filter { !$0.isTerminated }
 guard let target = candidates.first else {
-    fail("未找到运行中的 Gemini 主客户端（\(targetBundleID)）。请先打开 Gemini。")
+    fail("未找到运行中的 Gemini 主客户端（\(geminiBundleID)）。请先打开 Gemini。")
 }
 guard candidates.count == 1 else {
     let pids = candidates.map { String($0.processIdentifier) }.joined(separator: "、")
-    fail("找到多个 Gemini 主客户端实例（\(targetBundleID)），请关闭多余的实例后重试。PID：\(pids)。")
+    fail("找到多个 Gemini 主客户端实例（\(geminiBundleID)），请关闭多余的实例后重试。PID：\(pids)。")
 }
 
 let capturedAt = ISO8601DateFormatter().string(from: Date())
