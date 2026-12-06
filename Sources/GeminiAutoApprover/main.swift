@@ -28,10 +28,10 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasHotKey = false
     private var isTrackingMenu = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, dryRun: Bool = false) {
         self.defaults = defaults
         let choice = MonitoringDuration(savedValue: defaults.string(forKey: MonitoringDuration.preferenceKey))
-        monitor = GeminiMonitor(duration: choice, samples: sampleStore)
+        monitor = GeminiMonitor(duration: choice, samples: sampleStore, dryRun: dryRun)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -82,7 +82,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.menuHotKey = menuHotKey
         render()
         statusItem.isVisible = true
-        log("已启动，默认暂停（只读观察）")
+        log("已启动，默认暂停（\(monitor.dryRun ? "只读观察" : "自动全量通过")）")
         log("菜单栏项目：GeminiAutoApprove。也可在启动终端按 Ctrl-C 退出。")
         let toggleShortcut = GlobalHotKey.Shortcut.toggle.display
         log(hasHotKey ? "全局快捷键 \(toggleShortcut) 已注册" : "监听快捷键 \(toggleShortcut) 注册失败（\(result)）")
@@ -107,7 +107,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func render() {
         let state = monitor.enabled ? "运行中" : "已暂停"
         let title = monitor.enabled ? "暂停监听" : "开启监听"
-        let mode = " · 只读观察"
+        let mode = monitor.dryRun ? " · 只读观察" : " · 自动通过"
         toggleItem?.title = (hasHotKey ? "\(title)  \(GlobalHotKey.Shortcut.toggle.display)" : title) + mode
         durationItem?.title = "运行时长 · \(monitor.duration.label)"
         for item in durationItem?.submenu?.items ?? [] {
@@ -203,7 +203,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] {
     print("swift run GeminiAutoApprover [--dry-run]")
-    print("当前构建以只读方式识别授权卡片。")
+    print("开启监听后自动全量通过待确认的 Gemini 授权卡片；传入 --dry-run 时仅只读观察。")
     exit(EXIT_SUCCESS)
 }
 guard arguments.isEmpty || arguments == ["--dry-run"] else {
@@ -213,6 +213,6 @@ guard arguments.isEmpty || arguments == ["--dry-run"] else {
 
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
-let delegate = MenuBarApp()
+let delegate = MenuBarApp(dryRun: arguments == ["--dry-run"])
 application.delegate = delegate
 withExtendedLifetime(delegate) { application.run() }

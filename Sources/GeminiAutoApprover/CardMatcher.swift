@@ -86,6 +86,10 @@ enum AX {
         return AXUIElementCopyActionNames(button, &actions) == .success
             && (actions as? [String] ?? []).contains(kAXPressAction)
     }
+
+    static func press(_ button: AXUIElement) -> AXError {
+        AXUIElementPerformAction(button, kAXPressAction as CFString)
+    }
 }
 
 struct CardMatcher {

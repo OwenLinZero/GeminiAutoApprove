@@ -14,6 +14,7 @@ private final class Observation {
     private var requested = Set<Subscription>()
     private var registered = Set<Subscription>()
     private var retryable = Set<Subscription>()
+    private var lastReportedCounts: (Int, Int)?
     private let onEvent: (String) -> Void
 
     var hasSubscriptions: Bool { !registered.isEmpty }
@@ -87,7 +88,10 @@ private final class Observation {
     }
 
     private func reportSubscriptions() {
-        log("AXObserver PID \(pid)，订阅 \(registered.count)/\(requested.count)")
+        let counts = (registered.count, requested.count)
+        guard lastReportedCounts.map({ $0 != counts }) ?? true else { return }
+        lastReportedCounts = counts
+        log("AXObserver PID \(pid)，订阅 \(counts.0)/\(counts.1)")
     }
 
     deinit {
@@ -95,8 +99,28 @@ private final class Observation {
     }
 }
 
+struct RetryBudget {
+    private let delays: [TimeInterval]
+    private var attempts = 0
+
+    init(delays: [TimeInterval] = [0.3, 0.6, 1.2]) {
+        self.delays = delays
+    }
+
+    mutating func nextDelay() -> TimeInterval? {
+        guard attempts < delays.count else { return nil }
+        defer { attempts += 1 }
+        return delays[attempts]
+    }
+
+    mutating func reset() {
+        attempts = 0
+    }
+}
+
 final class GeminiMonitor {
     private static let retryDelays = [1, 2, 4, 8]
+    let dryRun: Bool
     private(set) var duration: MonitoringDuration
     var onStateChange: (() -> Void)?
     var enabled: Bool { session != nil }
@@ -116,11 +140,13 @@ final class GeminiMonitor {
     private var pendingEvents = Set<String>()
     private var lastPID: pid_t?
     private var gate = AttemptGate()
+    private var scanRetry = RetryBudget()
     private var lastStatus: String?
 
-    init(duration: MonitoringDuration = .defaultChoice, samples: CardSampleStore) {
+    init(duration: MonitoringDuration = .defaultChoice, samples: CardSampleStore, dryRun: Bool = false) {
         self.duration = duration
         self.samples = samples
+        self.dryRun = dryRun
     }
 
     func toggle() {
@@ -138,7 +164,7 @@ final class GeminiMonitor {
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.6)
         startSession()
         onStateChange?()
-        log("开始监听（只读观察） · \(duration.label)")
+        log("开始监听（\(dryRun ? "只读观察" : "自动全量通过")） · \(duration.label)")
         subscribeToWorkspace()
         reconcile(reason: "开启时扫描")
     }
@@ -218,6 +244,7 @@ final class GeminiMonitor {
         pendingScan?.invalidate()
         pendingScan = nil
         pendingEvents.removeAll()
+        scanRetry.reset()
         if let observation { log("已释放 Gemini PID \(observation.pid) 的 AXObserver") }
         observation = nil
     }
@@ -248,7 +275,10 @@ final class GeminiMonitor {
             gate = AttemptGate()
             lastPID = pid
         }
-        guard let next = Observation(pid: pid, onEvent: { [weak self] in self?.scheduleScan($0) }) else {
+        guard let next = Observation(pid: pid, onEvent: { [weak self] in
+            self?.scanRetry.reset()
+            self?.scheduleScan($0)
+        }) else {
             guard launchAttempt < Self.retryDelays.count else {
                 status("Gemini AXObserver 尚未就绪，等待下次应用激活")
                 return
@@ -340,7 +370,9 @@ final class GeminiMonitor {
         switch result {
         case .unavailable:
             status("消息树暂不可读", reason: reason)
+            scheduleTransientRetry("消息树补扫")
         case .clear:
+            scanRetry.reset()
             if let previous = gate.previous(in: conversation) {
                 guard matcher.previousRowIsRetired(previous, in: transcript),
                       currentWindow(of: observation.application) == window,
@@ -351,17 +383,23 @@ final class GeminiMonitor {
                     return
                 }
                 gate.clear(in: conversation)
-                status("原消息已结束等待 · 只读观察", reason: reason)
+                status(dryRun ? "原消息已结束等待 · 只读观察" : "原消息已结束等待", reason: reason)
                 return
             }
             status("当前消息无待确认卡片", reason: reason)
         case .manual(let message, let sample):
+            scanRetry.reset()
             if let sample { samples.record(sample) }
             status(message, reason: reason)
         case .pending(let card, let content, let permission, let sample):
             samples.record(sample)
             report(card, content: content, permission: permission, in: conversation, app: observation.application, reason: reason)
         }
+    }
+
+    private func scheduleTransientRetry(_ reason: String) {
+        guard let delay = scanRetry.nextDelay() else { return }
+        scheduleScan(reason, delay: delay)
     }
 
     private func report(_ card: CardIdentity, content: CardContent, permission: PermissionCard, in conversation: Conversation,
@@ -398,7 +436,20 @@ final class GeminiMonitor {
         let canPress = AX.canPress(current.button)
         // Synchronous AX reads can outlast the session deadline.
         guard enabled, !expireIfNeeded() else { return }
+        if !dryRun && !canPress {
+            status("允许按钮暂不可用，等待重试", reason: reason)
+            scheduleTransientRetry("按钮就绪补扫")
+            return
+        }
+        scanRetry.reset()
         gate.record(current, in: conversation)
+        let outcome: String
+        if dryRun {
+            outcome = canPress ? "允许按钮可用 · 只读观察" : "允许按钮暂不可用 · 只读观察"
+        } else {
+            let pressResult = AX.press(current.button)
+            outcome = pressResult == .success ? "已自动允许" : "自动允许失败（\(pressResult.rawValue)）"
+        }
         let category = permission.category?.label ?? "未归类"
         let displayCategory = permission.category == .mcp && permission.evidence == .cardText ? "\(category)（候选）" : category
         var fields = ["待确认卡片 · \(displayCategory)"]
@@ -410,8 +461,7 @@ final class GeminiMonitor {
         }
         if let operation = permission.operation { fields.append(operation) }
         fields.append("参数：\(permission.parameters.rawValue)")
-        fields.append(canPress ? "允许按钮可用" : "允许按钮暂不可用")
-        fields.append("人工确认")
+        fields.append(outcome)
         status(fields.joined(separator: " · "), reason: reason, alwaysLog: true)
     }
 

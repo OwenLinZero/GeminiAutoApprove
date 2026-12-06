@@ -47,4 +47,14 @@ final class AttemptGateTests: XCTestCase {
         XCTAssertFalse(gate.permits(first, in: conversation, previousIsRetired: true))
         XCTAssertTrue(gate.permits(later, in: conversation, previousIsRetired: false))
     }
+
+    func testRetryBudgetStopsAtLimitAndResets() {
+        var budget = RetryBudget()
+        XCTAssertEqual(budget.nextDelay(), 0.3)
+        XCTAssertEqual(budget.nextDelay(), 0.6)
+        XCTAssertEqual(budget.nextDelay(), 1.2)
+        XCTAssertNil(budget.nextDelay())
+        budget.reset()
+        XCTAssertEqual(budget.nextDelay(), 0.3)
+    }
 }
