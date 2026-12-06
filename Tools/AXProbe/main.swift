@@ -30,9 +30,36 @@ enum Visit {
     case leave(AXUIElement)
 }
 
+// Keep the ordinary tree format intact. Link extra fields to its 1-based lines.
+func appendDetails(_ element: AXUIElement, line: Int, to report: inout [String]) -> Int {
+    var names: CFArray?
+    let status = AXUIElementCopyAttributeNames(element, &names)
+    guard status == .success, let attributes = names as? [String] else {
+        report.append("Line \(line) attribute list: \(describeRead(status, nil))")
+        return 1
+    }
+    var errors = 0
+    for key in attributes.sorted() where !nodeAttributes.contains(key) && key != kAXChildrenAttribute {
+        let (status, value) = readAttribute(element, key)
+        if status == .noValue || status == .attributeUnsupported { continue }
+        if status != .success || value == nil { errors += 1 }
+        // Avoid following references into other messages or windows.
+        if let value, !(value is String || value is NSNumber || value is URL) {
+            report.append("Line \(line) \(key)=<non-scalar>")
+            continue
+        }
+        report.append("Line \(line) \(key)=\(describeRead(status, value))")
+    }
+    return errors
+}
+
 func appendTree(_ window: AXUIElement, to report: inout [String]) -> Int {
     var pending: [Visit] = [.enter(window)]
     var ancestors = Set<AXUIElement>()
+    let inspectPending = CommandLine.arguments.contains("--pending-details")
+    var row: AXUIElement?
+    var rowNodes: [(AXUIElement, Int)] = []
+    var details: [String] = []
     var readErrors = 0
 
     while let visit = pending.popLast() {
@@ -41,6 +68,17 @@ func appendTree(_ window: AXUIElement, to report: inout [String]) -> Int {
         case .enter(let node):
             element = node
         case .leave(let node):
+            if node == row {
+                let lines = rowNodes.map { report[$0.1 - 1] }
+                if lines.contains(where: { $0.contains("AXValue=\"正在等待输入\"") }),
+                   lines.contains(where: { $0.contains("AXIdentifier=\"tab_stop_允许\"") }) {
+                    for (element, line) in rowNodes {
+                        readErrors += appendDetails(element, line: line, to: &details)
+                    }
+                }
+                row = nil
+                rowNodes.removeAll(keepingCapacity: true)
+            }
             ancestors.remove(node)
             continue
         }
@@ -61,6 +99,8 @@ func appendTree(_ window: AXUIElement, to report: inout [String]) -> Int {
             return "\(attribute)=\(describeRead(status, value))"
         }
         report.append(indent + fields.joined(separator: "  "))
+        if inspectPending, row == nil, fields.first == "AXRole=\"AXRow\"" { row = element }
+        if row != nil { rowNodes.append((element, report.count)) }
 
         let (status, value) = readAttribute(element, kAXChildrenAttribute)
         if status == .success, let children = value as? [AXUIElement] {
@@ -71,6 +111,7 @@ func appendTree(_ window: AXUIElement, to report: inout [String]) -> Int {
             readErrors += 1
         }
     }
+    report.append(contentsOf: details)
     return readErrors
 }
 
@@ -120,7 +161,8 @@ var report = [
 ]
 var readErrors = 0
 for (index, window) in windows.enumerated() {
-    report.append("\n## AXWindows[\(index)]")
+    report.append("")
+    report.append("## AXWindows[\(index)]")
     readErrors += appendTree(window, to: &report)
 }
 report.append("\nRead errors: \(readErrors)")

@@ -7,18 +7,11 @@ struct CardLabels {
     let waiting = "正在等待输入"
     let allowID = "tab_stop_允许"
     let cancelID = "tab_stop_取消"
+    let rejectID = "tab_stop_拒绝"
     let allowLabel = "允许"
-
-    // The exact read-only sample and empty argument payload from Phase 1.
-    let connectorLabel = "Agent-Workbench-audit"
-    let toolHeading = "要运行“Get Me”吗？"
-    let toolPrompt = "Allow Gemini to run Get Me on your machine?"
-    let detailsLabel = "Details"
-    let emptyArguments = "{}"
 }
 
 struct Transcript {
-    let pane: AXUIElement
     let scrollArea: AXUIElement
     let list: AXUIElement
 }
@@ -29,11 +22,25 @@ struct CardIdentity: Equatable {
     let button: AXUIElement
 }
 
+// Kept only for the two scans, never stored in the observation history or log.
+struct CardContent: Equatable {
+    let heading: String?
+    let text: [String]
+    let rejects: Bool
+    let networkNotice: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rejects == rhs.rejects && lhs.networkNotice == rhs.networkNotice
+            && lhs.heading.map { Array($0.utf8) } == rhs.heading.map { Array($0.utf8) }
+            && lhs.text.elementsEqual(rhs.text) { $0.utf8.elementsEqual($1.utf8) }
+    }
+}
+
 enum CardScan {
     case unavailable
     case clear
-    case manual(String)
-    case match(CardIdentity)
+    case manual(String, sample: CardSample? = nil)
+    case pending(CardIdentity, CardContent, PermissionCard, CardSample)
 }
 
 enum AX {
@@ -85,9 +92,7 @@ struct CardMatcher {
     let labels = CardLabels()
 
     func transcript(in window: AXUIElement) -> Transcript? {
-        guard let hosting = AX.children(window, role: kAXGroupRole),
-              let splits = descendants(hosting, role: kAXSplitGroupRole),
-              let panes = descendants(splits, role: kAXGroupRole) else { return nil }
+        guard let panes = panes(in: window) else { return nil }
         var result: Transcript?
         for pane in panes {
             guard let scrolls = AX.children(pane, role: kAXScrollAreaRole) else { return nil }
@@ -99,11 +104,17 @@ struct CardMatcher {
                         AX.text($0, kAXIdentifierAttribute) == labels.messageColumn
                     }) else { continue }
                     guard result == nil else { return nil }
-                    result = Transcript(pane: pane, scrollArea: scroll, list: list)
+                    result = Transcript(scrollArea: scroll, list: list)
                 }
             }
         }
         return result
+    }
+
+    private func panes(in window: AXUIElement) -> [AXUIElement]? {
+        guard let hosting = AX.children(window, role: kAXGroupRole),
+              let splits = descendants(hosting, role: kAXSplitGroupRole) else { return nil }
+        return descendants(splits, role: kAXGroupRole)
     }
 
     private func descendants(_ roots: [AXUIElement], role: String) -> [AXUIElement]? {
@@ -126,50 +137,95 @@ struct CardMatcher {
             guard cells.count == 1, groups.count == 1, let message = groups.first else {
                 return .manual("尾部消息结构有歧义")
             }
-            return scan(row: row, message: message, pane: transcript.pane)
+            return scan(row: row, message: message)
         }
         return .unavailable
     }
 
-    private func scan(row: AXUIElement, message: AXUIElement, pane: AXUIElement) -> CardScan {
-        guard let statusNodes = AX.children(message, role: kAXStaticTextRole),
-              let wrappers = AX.children(message, role: kAXGroupRole),
-              let groups = descendants(wrappers, role: kAXGroupRole) else { return .unavailable }
-        let waitingText = statusNodes.compactMap { AX.text($0, kAXValueAttribute) }
-        guard waitingText.count == statusNodes.count else { return .unavailable }
-        guard waitingText.contains(labels.waiting) else { return .clear }
-
-        var candidates: [(AXUIElement, AXUIElement)] = []
-        for group in groups {
-            guard let buttons = AX.children(group, role: kAXButtonRole) else { return .unavailable }
-            let allow = buttons.filter { AX.text($0, kAXIdentifierAttribute) == labels.allowID }
-            let cancel = buttons.filter { AX.text($0, kAXIdentifierAttribute) == labels.cancelID }
-            guard !allow.isEmpty || !cancel.isEmpty else { continue }
-            guard buttons.count == 2, allow.count == 1, cancel.count == 1, let button = allow.first else {
-                return .manual("确认按钮不唯一")
-            }
-            candidates.append((group, button))
+    func previousRowIsRetired(_ previous: CardIdentity, before current: CardIdentity? = nil, in transcript: Transcript) -> Bool {
+        guard let rows = AX.children(transcript.list),
+              let previousIndex = rows.firstIndex(of: previous.row),
+              rows.lastIndex(of: previous.row) == previousIndex,
+              AX.role(previous.row) == kAXRowRole,
+              let cells = AX.children(previous.row, role: kAXCellRole), cells.count == 1,
+              let groups = descendants(cells, role: kAXGroupRole), groups.count == 1,
+              let message = groups.first else { return false }
+        if let current {
+            guard let currentIndex = rows.firstIndex(of: current.row), previousIndex < currentIndex else { return false }
         }
-        guard candidates.count == 1, let (card, button) = candidates.first else {
-            return .manual("等待输入，未找到唯一确认卡片")
+        let (status, value) = readAttribute(message, kAXChildrenAttribute)
+        guard status == .success, let nodes = value as? [AXUIElement], !nodes.isEmpty else { return false }
+        guard waitingForInput(among: nodes) == false else { return false }
+        for wrapper in nodes {
+            guard let role = AX.role(wrapper) else { return false }
+            if role == kAXGroupRole {
+                let (status, children) = readAttribute(wrapper, kAXChildrenAttribute)
+                guard status == .success, let children = children as? [AXUIElement],
+                      !children.contains(previous.card) else { return false }
+            }
+        }
+        return true
+    }
+
+    private func waitingForInput(among nodes: [AXUIElement]) -> Bool? {
+        var waiting = false
+        for node in nodes {
+            guard let role = AX.role(node) else { return nil }
+            if role == kAXStaticTextRole {
+                guard let text = AX.text(node, kAXValueAttribute) else { return nil }
+                waiting = waiting || text == labels.waiting
+            }
+        }
+        return waiting
+    }
+
+    private func scan(row: AXUIElement, message: AXUIElement) -> CardScan {
+        guard let nodes = AX.children(message), let waiting = waitingForInput(among: nodes) else { return .unavailable }
+        guard waiting else { return .clear }
+        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, rejects: Bool)?
+        for (index, wrapper) in nodes.enumerated() where AX.role(wrapper) == kAXGroupRole {
+            guard let groups = AX.children(wrapper, role: kAXGroupRole) else { return .unavailable }
+            for group in groups {
+                guard let buttons = AX.children(group, role: kAXButtonRole) else { return .unavailable }
+                let ids = buttons.map { AX.text($0, kAXIdentifierAttribute) }
+                let firstAllow = ids.firstIndex(of: labels.allowID)
+                let dismissals = ids.filter { $0 == labels.cancelID || $0 == labels.rejectID }
+                guard firstAllow != nil || !dismissals.isEmpty else { continue }
+                guard candidate == nil, buttons.count == 2, let firstAllow, dismissals.count == 1 else {
+                    return .manual("无法核验唯一的允许和取消或拒绝按钮", sample: CardSample(controls: .ambiguous))
+                }
+                candidate = (group, buttons[firstAllow], index, dismissals[0] == labels.rejectID)
+            }
+        }
+        guard let (card, button, wrapperIndex, rejects) = candidate else {
+            return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
         }
         let buttonLabel = AX.text(button, kAXDescriptionAttribute)?
             .split(whereSeparator: { $0 == "，" || $0 == "," }).first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard buttonLabel == labels.allowLabel,
               let headings = AX.children(card, role: kAXHeadingRole),
-              headings.count == 1,
-              headings.first.flatMap({ AX.text($0, kAXDescriptionAttribute) }) == labels.toolHeading,
-              AX.text(card, kAXDescriptionAttribute) == labels.toolHeading,
-              let textNodes = AX.children(card, role: kAXStaticTextRole),
-              textNodes.count == 3,
-              textNodes.compactMap({ AX.text($0, kAXValueAttribute) })
-                == [labels.toolPrompt, labels.detailsLabel, labels.emptyArguments],
-              let paneButtons = AX.children(pane, role: kAXButtonRole),
-              paneButtons.filter({ AX.text($0, kAXDescriptionAttribute) == labels.connectorLabel }).count == 1
-        else {
-            return .manual("检测到待确认卡片，请人工确认")
+              headings.count <= 1,
+              let textNodes = AX.children(card, role: kAXStaticTextRole) else {
+            return .manual("已发现待确认卡片，标题或按钮无法核验", sample: CardSample(controls: .unreadable))
         }
-        return .match(CardIdentity(row: row, card: card, button: button))
+        let heading = headings.first.flatMap { AX.text($0, kAXDescriptionAttribute) }
+        let text = textNodes.compactMap { AX.text($0, kAXValueAttribute) }
+        guard text.count == textNodes.count, headings.isEmpty || heading != nil else { return .unavailable }
+        let networkNotice = rejects && heading == "运行命令" && wrapperIndex > 0
+            && hasNetworkNotice(in: nodes[wrapperIndex - 1])
+        let permission = PermissionCard.classify(heading: heading, text: text, networkNotice: networkNotice)
+        let sample = CardSample(controls: rejects ? .allowReject : .allowCancel, heading: heading != nil,
+                                textFields: text.count, details: text.contains("Details") || text.contains("详细信息"),
+                                networkNotice: networkNotice, permission: permission)
+        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice)
+        return .pending(CardIdentity(row: row, card: card, button: button), content, permission, sample)
+    }
+
+    private func hasNetworkNotice(in group: AXUIElement) -> Bool {
+        guard AX.role(group) == kAXGroupRole, let fields = AX.children(group, role: kAXTextAreaRole),
+              fields.count == 1, let field = fields.first,
+              let text = AX.text(field, kAXValueAttribute) else { return false }
+        return text.hasPrefix("我需要运行一个需要网络访问权限的命令。")
     }
 }

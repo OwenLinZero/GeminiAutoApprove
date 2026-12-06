@@ -1,22 +1,38 @@
 import AppKit
 
 private let timestamp = ISO8601DateFormatter()
+private let logDirectory = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Logs/GeminiAutoApprover", isDirectory: true)
+private let localLog = LocalLog(directory: logDirectory)
+private let sampleStore = CardSampleStore(directory: logDirectory.appendingPathComponent("CardSamples", isDirectory: true)) { message in
+    DispatchQueue.main.async { log(message) }
+}
 
 func log(_ message: String) {
-    print("\(timestamp.string(from: Date())) \(message)")
+    let line = "\(timestamp.string(from: Date())) \(message)"
+    print(line)
     fflush(stdout)
+    localLog.append(line)
 }
 
 final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let defaults: UserDefaults
     private let monitor: GeminiMonitor
     private var statusItem: NSStatusItem?
     private var toggleItem: NSMenuItem?
+    private var durationItem: NSMenuItem?
+    private var remainingItem: NSMenuItem?
+    private var countdownTimer: Timer?
     private var hotKey: GlobalHotKey?
     private var menuHotKey: GlobalHotKey?
     private var hasHotKey = false
     private var isTrackingMenu = false
 
-    init(dryRun: Bool) { monitor = GeminiMonitor(dryRun: dryRun) }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let choice = MonitoringDuration(savedValue: defaults.string(forKey: MonitoringDuration.preferenceKey))
+        monitor = GeminiMonitor(duration: choice, samples: sampleStore)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let statusItem = NSStatusBar.system.statusItem(withLength: 24)
@@ -26,13 +42,34 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let toggle = NSMenuItem(title: "", action: #selector(toggleMonitoring), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
+        let remaining = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        menu.addItem(remaining)
+        let duration = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        for choice in MonitoringDuration.allCases {
+            let item = NSMenuItem(title: choice.label, action: #selector(selectDuration(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            choices.addItem(item)
+        }
+        duration.submenu = choices
+        menu.addItem(duration)
         menu.addItem(.separator())
+        let logs = NSMenuItem(title: "打开日志", action: #selector(openLog), keyEquivalent: "")
+        logs.target = self
+        menu.addItem(logs)
+        let samples = NSMenuItem(title: "打开卡片样本", action: #selector(openCardSamples), keyEquivalent: "")
+        samples.target = self
+        menu.addItem(samples)
         let quit = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
         statusItem.menu = menu
         self.statusItem = statusItem
         self.toggleItem = toggle
+        self.durationItem = duration
+        self.remainingItem = remaining
+        monitor.onStateChange = { [weak self] in self?.render() }
 
         let hotKey = GlobalHotKey(.toggle) { [weak self] in self?.toggleMonitoring() }
         let result = hotKey.register()
@@ -45,8 +82,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.menuHotKey = menuHotKey
         render()
         statusItem.isVisible = true
-        log(monitor.dryRun ? "已启动，默认暂停（只读观察）" : "已启动，默认暂停")
-        log("菜单栏项目：GeminiAutoApprover。也可在启动终端按 Ctrl-C 退出。")
+        log("已启动，默认暂停（只读观察）")
+        log("菜单栏项目：GeminiAutoApprove。也可在启动终端按 Ctrl-C 退出。")
         let toggleShortcut = GlobalHotKey.Shortcut.toggle.display
         log(hasHotKey ? "全局快捷键 \(toggleShortcut) 已注册" : "监听快捷键 \(toggleShortcut) 注册失败（\(result)）")
         let menuShortcut = GlobalHotKey.Shortcut.menu.display
@@ -57,50 +94,56 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleMonitoring() {
         monitor.toggle()
-        render()
+    }
+
+    @objc private func selectDuration(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let choice = MonitoringDuration(rawValue: value) else {
+            return
+        }
+        defaults.set(choice.rawValue, forKey: MonitoringDuration.preferenceKey)
+        monitor.selectDuration(choice)
     }
 
     private func render() {
         let state = monitor.enabled ? "运行中" : "已暂停"
         let title = monitor.enabled ? "暂停监听" : "开启监听"
-        let mode = monitor.dryRun ? " · 只读观察" : ""
+        let mode = " · 只读观察"
         toggleItem?.title = (hasHotKey ? "\(title)  \(GlobalHotKey.Shortcut.toggle.display)" : title) + mode
-        let description = "GeminiAutoApprover · \(state)\(mode)"
+        durationItem?.title = "运行时长 · \(monitor.duration.label)"
+        for item in durationItem?.submenu?.items ?? [] {
+            item.state = item.representedObject as? String == monitor.duration.rawValue ? .on : .off
+        }
+        updateCountdown()
+        let description = "GeminiAutoApprove · \(state)\(mode)"
         if let button = statusItem?.button {
-            let image = statusIcon(running: monitor.enabled, description: description)
+            let image = MenuBarIcon.image(isActive: monitor.enabled)
+            image.accessibilityDescription = description
             button.image = image
-            button.title = image == nil ? (monitor.enabled ? "●" : "○") : ""
-            button.imagePosition = image == nil ? .noImage : .imageOnly
-            button.contentTintColor = monitor.enabled ? .systemGreen : .systemGray
+            button.imagePosition = .imageOnly
             button.setAccessibilityLabel(description)
             button.toolTip = description
         }
     }
 
-    private func statusIcon(running: Bool, description: String) -> NSImage? {
-        let size = NSSize(width: 16, height: 16)
-        let pixels = 32
-        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                            isPlanar: false, colorSpaceName: .deviceRGB,
-                                            bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext else { return nil }
-        context.clear(CGRect(x: 0, y: 0, width: pixels, height: pixels))
-        context.scaleBy(x: 2, y: 2)
-        let dot = CGRect(x: 3.5, y: 3.5, width: 9, height: 9)
-        if running {
-            context.setFillColor(NSColor.systemGreen.cgColor)
-            context.fillEllipse(in: dot)
-        } else {
-            context.setStrokeColor(NSColor.systemGray.cgColor)
-            context.setLineWidth(1.5)
-            context.strokeEllipse(in: dot)
+    private func updateCountdown() {
+        let remaining = monitor.remainingSeconds
+        remainingItem?.isHidden = remaining == nil
+        if let remaining {
+            let text = String(format: "%02lld:%02lld:%02lld", remaining / 3600, (remaining / 60) % 60, remaining % 60)
+            remainingItem?.title = "剩余 \(text)"
         }
-        bitmap.size = size
-        let image = NSImage(size: size)
-        image.addRepresentation(bitmap)
-        image.accessibilityDescription = description
-        return image
+        guard isTrackingMenu, remaining != nil else {
+            countdownTimer?.invalidate()
+            countdownTimer = nil
+            return
+        }
+        guard countdownTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, !self.monitor.expireIfNeeded() else { return }
+            self.updateCountdown()
+        }
+        countdownTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func showMenu() {
@@ -110,27 +153,57 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isTrackingMenu = true
+        monitor.expireIfNeeded()
+        updateCountdown()
         log("已打开控制菜单")
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isTrackingMenu = false
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+    }
+
+    @objc private func openLog() {
+        localLog.flush()
+        if NSWorkspace.shared.open(localLog.fileURL) { return }
+        let alert = NSAlert()
+        alert.messageText = "无法打开本地日志"
+        alert.informativeText = localLog.fileURL.path
+        alert.runModal()
+    }
+
+    @objc private func openCardSamples() {
+        sampleStore.flush()
+        let directory = sampleStore.directory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                  attributes: [.posixPermissions: 0o700])
+        if NSWorkspace.shared.open(directory) { return }
+        let alert = NSAlert()
+        alert.messageText = "无法打开卡片样本"
+        alert.informativeText = directory.path
+        alert.runModal()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
 
     func applicationWillTerminate(_ notification: Notification) {
+        countdownTimer?.invalidate()
+        monitor.onStateChange = nil
         monitor.stop()
         hotKey?.unregister()
         menuHotKey?.unregister()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        sampleStore.flush()
         log("已退出")
+        localLog.flush()
     }
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] {
     print("swift run GeminiAutoApprover [--dry-run]")
+    print("当前构建以只读方式识别授权卡片。")
     exit(EXIT_SUCCESS)
 }
 guard arguments.isEmpty || arguments == ["--dry-run"] else {
@@ -140,6 +213,6 @@ guard arguments.isEmpty || arguments == ["--dry-run"] else {
 
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
-let delegate = MenuBarApp(dryRun: arguments == ["--dry-run"])
+let delegate = MenuBarApp()
 application.delegate = delegate
 withExtendedLifetime(delegate) { application.run() }

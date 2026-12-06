@@ -25,5 +25,6 @@ let package = Package(
                 ]),
             ]
         ),
+        .testTarget(name: "GeminiAutoApproverTests", dependencies: ["GeminiAutoApprover"]),
     ]
 )

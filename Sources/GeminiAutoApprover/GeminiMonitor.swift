@@ -42,7 +42,7 @@ private final class Observation {
         var next = Set((layout + [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification])
             .map { Subscription(element: application, notification: $0) })
         if let window {
-            next.formUnion(layout.map { Subscription(element: window, notification: $0) })
+            next.formUnion((layout + [kAXTitleChangedNotification]).map { Subscription(element: window, notification: $0) })
         }
         if let transcript {
             for element in [transcript.scrollArea, transcript.list] {
@@ -95,43 +95,17 @@ private final class Observation {
     }
 }
 
-private struct Conversation: Hashable {
-    let window: AXUIElement
-    let title: String?
-}
-
-private struct AttemptGate {
-    private var waitingToClear = Set<Conversation>()
-    private var recent: [CardIdentity] = []
-    private var nextPress = DispatchTime.now()
-
-    mutating func clear(in conversation: Conversation) {
-        waitingToClear.remove(conversation)
-    }
-
-    func permits(_ card: CardIdentity, in conversation: Conversation) -> Bool {
-        !waitingToClear.contains(conversation) && waitingToClear.count < 64 && !recent.contains(card)
-    }
-
-    var cooldownRemaining: TimeInterval {
-        let now = DispatchTime.now().uptimeNanoseconds
-        let next = nextPress.uptimeNanoseconds
-        return next > now ? Double(next - now) / 1_000_000_000 : 0
-    }
-
-    mutating func record(_ card: CardIdentity, in conversation: Conversation) {
-        waitingToClear.insert(conversation)
-        recent.append(card)
-        if recent.count > 64 { recent.removeFirst() }
-        nextPress = .now() + .milliseconds(1_500)
-    }
-}
-
 final class GeminiMonitor {
     private static let retryDelays = [1, 2, 4, 8]
-    let dryRun: Bool
-    private(set) var enabled = false
+    private(set) var duration: MonitoringDuration
+    var onStateChange: (() -> Void)?
+    var enabled: Bool { session != nil }
+    var remainingSeconds: Int64? { session?.remainingSeconds(at: clock.now) }
+    private let clock = ContinuousClock()
+    private var session: MonitoringSession?
+    private var expirationTask: Task<Void, Never>?
     private let matcher = CardMatcher()
+    private let samples: CardSampleStore
     private let workspace = NSWorkspace.shared
     private var workspaceTokens: [NSObjectProtocol] = []
     private var observation: Observation?
@@ -144,10 +118,14 @@ final class GeminiMonitor {
     private var gate = AttemptGate()
     private var lastStatus: String?
 
-    init(dryRun: Bool) { self.dryRun = dryRun }
+    init(duration: MonitoringDuration = .defaultChoice, samples: CardSampleStore) {
+        self.duration = duration
+        self.samples = samples
+    }
 
     func toggle() {
         if enabled {
+            if expireIfNeeded() { return }
             stop()
             log("已暂停")
             return
@@ -157,19 +135,62 @@ final class GeminiMonitor {
             log("辅助功能权限缺失。请授权启动终端或应用，然后重新开启。")
             return
         }
-        enabled = true
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.6)
-        log(dryRun ? "开始监听（只读观察）" : "开始监听（只读 Get Me 自动确认）")
+        startSession()
+        onStateChange?()
+        log("开始监听（只读观察） · \(duration.label)")
         subscribeToWorkspace()
         reconcile(reason: "开启时扫描")
     }
 
+    func selectDuration(_ choice: MonitoringDuration) {
+        guard choice != duration else { return }
+        expireIfNeeded()
+        duration = choice
+        if enabled {
+            startSession()
+            log("监听时长已改为 \(choice.label)")
+        }
+        onStateChange?()
+    }
+
+    private func startSession() {
+        expirationTask?.cancel()
+        expirationTask = nil
+        let next = MonitoringSession(duration: duration, startedAt: clock.now)
+        session = next
+        guard let deadline = next.deadline else { return }
+        let clock = self.clock
+        expirationTask = Task { @MainActor [weak self] in
+            do {
+                try await clock.sleep(until: deadline)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.session?.deadline == deadline else { return }
+            self.expireIfNeeded()
+        }
+    }
+
+    @discardableResult
+    func expireIfNeeded() -> Bool {
+        guard session?.hasExpired(at: clock.now) == true else { return false }
+        stop()
+        log("运行时长已到，已自动暂停")
+        return true
+    }
+
     func stop() {
-        enabled = false
+        let wasEnabled = enabled
+        session = nil
+        gate = AttemptGate()
+        expirationTask?.cancel()
+        expirationTask = nil
         for token in workspaceTokens { workspace.notificationCenter.removeObserver(token) }
         workspaceTokens.removeAll()
         detach()
         lastStatus = nil
+        if wasEnabled { onStateChange?() }
     }
 
     private func subscribeToWorkspace() {
@@ -201,10 +222,14 @@ final class GeminiMonitor {
         observation = nil
     }
 
-    private func reconcile(reason: String, launchAttempt: Int = 0) {
-        guard enabled else { return }
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
+    private func runningGeminiApplications() -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
             .filter { !$0.isTerminated }
+    }
+
+    private func reconcile(reason: String, launchAttempt: Int = 0) {
+        guard enabled, !expireIfNeeded() else { return }
+        let apps = runningGeminiApplications()
         guard apps.count == 1, let app = apps.first else {
             detach()
             status(apps.isEmpty ? "等待 Gemini 启动" : "有多个 Gemini 主客户端实例，等待唯一实例")
@@ -257,7 +282,8 @@ final class GeminiMonitor {
         let delay = delays[registrationRetryCount]
         registrationRetryCount += 1
         let work = DispatchWorkItem { [weak self, weak observation] in
-            guard let self, let observation, self.enabled, self.observation === observation else { return }
+            guard let self, let observation, self.enabled, self.observation === observation,
+                  !self.expireIfNeeded() else { return }
             self.registrationRetry = nil
             if observation.retryRegistrations() {
                 self.scan(reason: "订阅恢复")
@@ -294,7 +320,7 @@ final class GeminiMonitor {
     }
 
     private func scan(reason: String) {
-        guard enabled, let observation else { return }
+        guard enabled, !expireIfNeeded(), let observation else { return }
         let window = currentWindow(of: observation.application)
         let transcript = window.flatMap { matcher.transcript(in: $0) }
         observation.rebind(window: window, transcript: transcript)
@@ -309,22 +335,39 @@ final class GeminiMonitor {
             return
         }
         let conversation = Conversation(window: window, title: AX.text(window, kAXTitleAttribute))
-        switch matcher.scan(transcript) {
+        let result = matcher.scan(transcript)
+        guard enabled, !expireIfNeeded() else { return }
+        switch result {
         case .unavailable:
             status("消息树暂不可读", reason: reason)
         case .clear:
-            gate.clear(in: conversation)
+            if let previous = gate.previous(in: conversation) {
+                guard matcher.previousRowIsRetired(previous, in: transcript),
+                      currentWindow(of: observation.application) == window,
+                      AX.text(window, kAXTitleAttribute) == conversation.title,
+                      matcher.transcript(in: window)?.list == transcript.list,
+                      enabled, !expireIfNeeded() else {
+                    status("原卡片结束状态未确认", reason: reason)
+                    return
+                }
+                gate.clear(in: conversation)
+                status("原消息已结束等待 · 只读观察", reason: reason)
+                return
+            }
             status("当前消息无待确认卡片", reason: reason)
-        case .manual(let message):
+        case .manual(let message, let sample):
+            if let sample { samples.record(sample) }
             status(message, reason: reason)
-        case .match(let card):
-            confirm(card, in: conversation, app: observation.application, reason: reason)
+        case .pending(let card, let content, let permission, let sample):
+            samples.record(sample)
+            report(card, content: content, permission: permission, in: conversation, app: observation.application, reason: reason)
         }
     }
 
-    private func confirm(_ card: CardIdentity, in conversation: Conversation, app: AXUIElement, reason: String) {
-        guard gate.permits(card, in: conversation) else {
-            status("跳过已处理卡片", reason: reason)
+    private func report(_ card: CardIdentity, content: CardContent, permission: PermissionCard, in conversation: Conversation,
+                        app: AXUIElement, reason: String) {
+        guard gate.canConsider(card, in: conversation) else {
+            status("跳过已观察卡片或身份不明确的后续卡片", reason: reason)
             return
         }
         let cooldown = gate.cooldownRemaining
@@ -335,25 +378,45 @@ final class GeminiMonitor {
         guard let window = currentWindow(of: app), window == conversation.window,
               AX.text(window, kAXTitleAttribute) == conversation.title,
               let transcript = matcher.transcript(in: window),
-              case .match(let current) = matcher.scan(transcript),
-              current == card,
-              currentWindow(of: app) == window,
-              AX.text(window, kAXTitleAttribute) == conversation.title,
-              AX.canPress(current.button) else {
+              case .pending(let current, let reread, _, _) = matcher.scan(transcript),
+              current == card, reread == content else {
             status("卡片二次校验未通过", reason: reason)
             return
         }
-        gate.record(current, in: conversation)
-        if dryRun {
-            status("只读命中 Get Me，AXEnabled=true，AXPress 可用", reason: reason)
+        let previousIsRetired = gate.previous(in: conversation).map {
+            matcher.previousRowIsRetired($0, before: current, in: transcript)
+        } ?? true
+        guard gate.permits(current, in: conversation, previousIsRetired: previousIsRetired) else {
+            status("上一条消息的确认状态不明，当前卡片需人工确认", reason: reason)
             return
         }
-        let result = AXUIElementPerformAction(current.button, kAXPressAction as CFString)
-        status("Get Me AXPress 返回 \(result.rawValue)", reason: reason)
+        guard currentWindow(of: app) == window,
+              AX.text(window, kAXTitleAttribute) == conversation.title else {
+            status("卡片二次校验未通过", reason: reason)
+            return
+        }
+        let canPress = AX.canPress(current.button)
+        // Synchronous AX reads can outlast the session deadline.
+        guard enabled, !expireIfNeeded() else { return }
+        gate.record(current, in: conversation)
+        let category = permission.category?.label ?? "未归类"
+        let displayCategory = permission.category == .mcp && permission.evidence == .cardText ? "\(category)（候选）" : category
+        var fields = ["待确认卡片 · \(displayCategory)"]
+        fields.append("依据：\(permission.evidence.rawValue)")
+        if let provider = permission.provider {
+            fields.append(provider)
+        } else if permission.category == .mcp {
+            fields.append("来源未核实")
+        }
+        if let operation = permission.operation { fields.append(operation) }
+        fields.append("参数：\(permission.parameters.rawValue)")
+        fields.append(canPress ? "允许按钮可用" : "允许按钮暂不可用")
+        fields.append("人工确认")
+        status(fields.joined(separator: " · "), reason: reason, alwaysLog: true)
     }
 
-    private func status(_ message: String, reason: String? = nil) {
-        guard lastStatus != message else { return }
+    private func status(_ message: String, reason: String? = nil, alwaysLog: Bool = false) {
+        guard alwaysLog || lastStatus != message else { return }
         lastStatus = message
         log(reason.map { "[\($0)] \(message)" } ?? message)
     }
