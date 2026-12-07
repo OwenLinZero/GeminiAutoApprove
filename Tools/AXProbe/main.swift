@@ -174,7 +174,23 @@ do {
     try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
     )
-    try (report.joined(separator: "\n") + "\n").write(to: output, atomically: true, encoding: .utf8)
+    let temporary = directory.appendingPathComponent(".ax_tree.\(ProcessInfo.processInfo.processIdentifier).tmp")
+    let fd = open(temporary.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    let payload = Data((report.joined(separator: "\n") + "\n").utf8)
+    do {
+        try FileHandle(fileDescriptor: fd, closeOnDealloc: true).write(contentsOf: payload)
+    } catch {
+        unlink(temporary.path)
+        throw error
+    }
+    guard rename(temporary.path, output.path) == 0 else {
+        let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+        unlink(temporary.path)
+        throw POSIXError(code)
+    }
 } catch {
     fail("报告写入失败（\(error.localizedDescription)）。")
 }

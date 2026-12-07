@@ -1,6 +1,27 @@
 import Darwin
 import Foundation
 
+enum AppLog {
+    private static let timestamp = ISO8601DateFormatter()
+    static let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/GeminiAutoApprover", isDirectory: true)
+    static let local = LocalLog(directory: directory)
+    static let samples = CardSampleStore(directory: directory.appendingPathComponent("CardSamples", isDirectory: true)) { message in
+        DispatchQueue.main.async { log(message) }
+    }
+
+    static func write(_ message: String) {
+        let line = "\(timestamp.string(from: Date())) \(message)"
+        print(line)
+        fflush(stdout)
+        local.append(line)
+    }
+}
+
+func log(_ message: String) {
+    AppLog.write(message)
+}
+
 final class LocalLog {
     let fileURL: URL
     private let directory: URL

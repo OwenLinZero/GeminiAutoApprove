@@ -7,10 +7,19 @@ struct Conversation: Hashable {
 }
 
 struct AttemptGate {
-    private static let historyLimit = 64
+    enum BlockReason: Equatable {
+        case alreadyAttempted
+        case sameRowRedraw
+        case capacityReached
+    }
+
+    static let historyLimit = 64
     private var unresolved: [Conversation: CardIdentity] = [:]
     private var recent: [CardIdentity] = []
     private var nextPress = DispatchTime.now()
+
+    var unresolvedCount: Int { unresolved.count }
+    var isAtCapacity: Bool { unresolved.count >= Self.historyLimit }
 
     func previous(in conversation: Conversation) -> CardIdentity? { unresolved[conversation] }
 
@@ -18,10 +27,25 @@ struct AttemptGate {
         unresolved.removeValue(forKey: conversation)
     }
 
+    /// Drops unresolved entries for windows that no longer exist so closed windows never exhaust capacity.
+    @discardableResult
+    mutating func pruneUnresolved(keepingWindows activeWindows: Set<AXUIElement>) -> Int {
+        let before = unresolved.count
+        unresolved = unresolved.filter { activeWindows.contains($0.key.window) }
+        return before - unresolved.count
+    }
+
+    func considerationBlockReason(_ card: CardIdentity, in conversation: Conversation) -> BlockReason? {
+        guard !recent.contains(card) else { return .alreadyAttempted }
+        guard let prior = previous(in: conversation) else {
+            return unresolved.count < Self.historyLimit ? nil : .capacityReached
+        }
+        let distinct = prior.row != card.row && prior.card != card.card && prior.button != card.button
+        return distinct ? nil : .sameRowRedraw
+    }
+
     func canConsider(_ card: CardIdentity, in conversation: Conversation) -> Bool {
-        guard !recent.contains(card) else { return false }
-        guard let prior = previous(in: conversation) else { return unresolved.count < Self.historyLimit }
-        return prior.row != card.row && prior.card != card.card && prior.button != card.button
+        considerationBlockReason(card, in: conversation) == nil
     }
 
     func permits(_ card: CardIdentity, in conversation: Conversation, previousIsRetired: Bool) -> Bool {
