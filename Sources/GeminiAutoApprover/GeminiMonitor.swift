@@ -596,21 +596,30 @@ final class GeminiMonitor {
         case .logOnly(let message):
             log("[\(reason)] \(message)")
             return false
+        case .logAndScheduleCheck(let message, let delay):
+            log("[\(reason)] \(message)")
+            scheduleSchedulerCheck(after: delay)
+            return false
         case .scheduleCheck(let delay):
             scheduleSchedulerCheck(after: delay)
             return false
         case .pressConversation(let sessionID, let message):
             guard !dryRun else { return false }
+            let hasBackgroundCandidates = !(sidebar?.backgroundNeedingAttention.isEmpty ?? true)
             guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
                 log("[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮调度")
-                scheduler.handlePressFailure()
+                if let retryAfter = scheduler.handlePressFailure(hasBackgroundCandidates: hasBackgroundCandidates) {
+                    scheduleSchedulerCheck(after: retryAfter)
+                }
                 return false
             }
             log("[\(reason)] \(message)")
             let pressResult = AX.press(button)
             if pressResult != .success {
                 log("[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮调度")
-                scheduler.handlePressFailure()
+                if let retryAfter = scheduler.handlePressFailure(hasBackgroundCandidates: hasBackgroundCandidates) {
+                    scheduleSchedulerCheck(after: retryAfter)
+                }
                 return false
             }
             scheduleSchedulerCheck(after: 0.4)

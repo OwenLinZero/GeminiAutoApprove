@@ -50,19 +50,27 @@ struct SidebarMatcher {
     static let defaultMaxPinned = 12
     static let defaultMaxUnpinned = 5
     static let defaultMaxScannedRows = 20
+    static let defaultMaxOutlineSearchNodes = 256
+    static let defaultMaxOutlineSearchDepth = 16
 
     let maxPinned: Int
     let maxUnpinned: Int
     let maxScannedRows: Int
+    let maxOutlineSearchNodes: Int
+    let maxOutlineSearchDepth: Int
 
     init(
         maxPinned: Int = defaultMaxPinned,
         maxUnpinned: Int = defaultMaxUnpinned,
-        maxScannedRows: Int = defaultMaxScannedRows
+        maxScannedRows: Int = defaultMaxScannedRows,
+        maxOutlineSearchNodes: Int = defaultMaxOutlineSearchNodes,
+        maxOutlineSearchDepth: Int = defaultMaxOutlineSearchDepth
     ) {
         self.maxPinned = maxPinned
         self.maxUnpinned = maxUnpinned
         self.maxScannedRows = maxScannedRows
+        self.maxOutlineSearchNodes = maxOutlineSearchNodes
+        self.maxOutlineSearchDepth = maxOutlineSearchDepth
     }
 
     static func parseRow(_ descriptor: SidebarRowDescriptor) -> SidebarItem? {
@@ -209,19 +217,31 @@ struct SidebarMatcher {
         )
     }
 
-    private func findSidebarOutline(in window: AXUIElement) -> AXUIElement? {
-        var queue: [AXUIElement] = [window]
-        var visited = Set<AXUIElement>()
-        var fallback: AXUIElement?
+    static func findSidebarOutline<Node: Hashable>(
+        from root: Node,
+        maxNodes: Int = defaultMaxOutlineSearchNodes,
+        maxDepth: Int = defaultMaxOutlineSearchDepth,
+        role: (Node) -> String?,
+        description: (Node) -> String?,
+        children: (Node) -> [Node]?
+    ) -> Node? {
+        guard maxNodes > 0, maxDepth >= 0 else { return nil }
+        var queue: [(node: Node, depth: Int)] = [(root, 0)]
+        var head = 0
+        var visited = Set<Node>()
+        var visitedCount = 0
+        var fallback: Node?
 
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
+        while head < queue.count, visitedCount < maxNodes {
+            let (current, depth) = queue[head]
+            head += 1
             guard visited.insert(current).inserted else { continue }
+            visitedCount += 1
 
-            let role = AX.role(current)
-            if role == kAXOutlineRole {
-                let description = AX.text(current, kAXDescriptionAttribute)
-                if description == "边栏" || description == "Sidebar" {
+            let nodeRole = role(current)
+            if nodeRole == kAXOutlineRole {
+                let nodeDescription = description(current)
+                if nodeDescription == "边栏" || nodeDescription == "Sidebar" {
                     return current
                 }
                 if fallback == nil {
@@ -230,15 +250,29 @@ struct SidebarMatcher {
                 continue
             }
 
-            if role == kAXRowRole || role == "AXWebArea" || role == "AXTextArea" {
+            if nodeRole == kAXRowRole || nodeRole == "AXWebArea" || nodeRole == "AXTextArea" {
                 continue
             }
 
-            if let children = AX.children(current) {
-                queue.append(contentsOf: children)
+            guard depth < maxDepth, visitedCount < maxNodes else { continue }
+            if let nextChildren = children(current) {
+                for child in nextChildren {
+                    queue.append((child, depth + 1))
+                }
             }
         }
         return fallback
+    }
+
+    private func findSidebarOutline(in window: AXUIElement) -> AXUIElement? {
+        Self.findSidebarOutline(
+            from: window,
+            maxNodes: maxOutlineSearchNodes,
+            maxDepth: maxOutlineSearchDepth,
+            role: { AX.role($0) },
+            description: { AX.text($0, kAXDescriptionAttribute) },
+            children: { AX.children($0) }
+        )
     }
 
     private func readRow(_ row: AXUIElement) -> (SidebarRowDescriptor, AXUIElement)? {
