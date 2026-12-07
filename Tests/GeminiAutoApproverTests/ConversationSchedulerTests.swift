@@ -106,7 +106,7 @@ final class ConversationSchedulerTests: XCTestCase {
             idleGate: gate
         )
 
-        // Advance past 2.5s awaitCardTimeout -> must force return to originID + 10s target cooldown
+        // Advance past 2.5s awaitCardTimeout -> must force return to originID + 60s manualBlockedCooldown
         now += .milliseconds(2_600)
         let timeoutAction = scheduler.tick(
             selectedID: targetID,
@@ -117,12 +117,12 @@ final class ConversationSchedulerTests: XCTestCase {
         )
         XCTAssertEqual(
             timeoutAction,
-            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时，正在切回原会话并进入冷却")
+            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 60 秒冷却")
         )
         XCTAssertEqual(scheduler.state, .returningTo(originID: originID, startedAt: now))
         XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
 
-        // Return lands and global cooldown expires, but targetID is still within 10s cooldown
+        // Return lands and global cooldown expires, but targetID is still within 60s cooldown at 30s
         now += .milliseconds(200)
         _ = scheduler.tick(
             selectedID: originID,
@@ -131,7 +131,7 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        now += .seconds(5)
+        now += .seconds(30)
         let blockedByCooldown = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -139,14 +139,15 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        if case .scheduleCheck = blockedByCooldown {
+        if case .scheduleCheck(let remaining) = blockedByCooldown {
+            XCTAssertEqual(remaining, 29.8, accuracy: 0.3)
             XCTAssertEqual(scheduler.state, .idle)
         } else {
-            XCTFail("Expected targetID to stay blocked during 10s cooldown, got \(blockedByCooldown)")
+            XCTFail("Expected targetID to stay blocked during 60s cooldown at 30s, got \(blockedByCooldown)")
         }
 
-        // After 10s cooldown expires, targetID can be retried; if attempt fails, must return and re-cooldown
-        now += .seconds(6)
+        // After 61s cooldown expires, targetID can be retried; if attempt fails, must return and apply 10s cooldown
+        now += .seconds(31)
         let retrySwitch = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -170,6 +171,40 @@ final class ConversationSchedulerTests: XCTestCase {
             .pressConversation(sessionID: originID, logMessage: "后台审批未通过或失败，正在切回原会话并进入冷却")
         )
         XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
+
+        // Failure still uses 10s targetCooldown (blocked at 5s, retried after 11s)
+        now += .milliseconds(200)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .seconds(5)
+        let blockedAfterFailure = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        if case .scheduleCheck(let remainingAfterFailure) = blockedAfterFailure {
+            XCTAssertEqual(remainingAfterFailure, 4.8, accuracy: 0.3)
+            XCTAssertEqual(scheduler.state, .idle)
+        } else {
+            XCTFail("Expected targetID to stay blocked during 10s failure cooldown, got \(blockedAfterFailure)")
+        }
+
+        now += .seconds(6)
+        let retryAfterFailureCooldown = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(retryAfterFailureCooldown, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
     }
 
     func testUserIdleGateDefersWhenFrontmostAndActiveAllowsWhenIdleOrBackground() {

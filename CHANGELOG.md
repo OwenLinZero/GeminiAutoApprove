@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07 · 构建 18 · 后台遮挡自动唤醒与假红旗 60 秒长冷却
+
+- 解决 Gemini 在后台/被其他窗口遮挡时不自动审批：在 `UserIdleGate` 暴露只读属性 `isFrontmost`；`GeminiMonitor.subscribeToWorkspace()` 新增监听 `NSWorkspace.didDeactivateApplicationNotification`，Gemini 切到后台时若已开启且非 `--dry-run` 立即安排 `0.3s` 后台调度唤醒；复用现有 5 秒 `healthTimer`，通过 `shouldRunBackgroundPoll(...)` 判断在后台空闲且无待执行调度定时器时触发 `scan(reason: "后台定时巡检")`。
+- 侧栏假红旗等待超时改用 60 秒长冷却：`ConversationScheduler.tick()` 的 `.awaitingCard` 超时分支将目标冷却从 `10s` 调整为 `manualBlockedCooldown`（`60s`），避免残留假红旗导致每 10 秒反复空切。
+
 ## 2026-12-07 · 构建 17 · 真机多对话并发三大根因修复
 
 - 兼容侧栏按钮 `AXPress` 返回 `-25205`（`kAXErrorAttributeUnsupported`）：新增 `GeminiMonitor.isAcceptedSidebarPressResult(_:)`，在 `.success` 与 `.attributeUnsupported` 时均保留 `.switchingTo` / `.returningTo` 状态并安排 `0.4s` 复查，以真实侧栏 `selectedID` 变化作为切换成功唯一依据，避免误丢 `returnTo`。

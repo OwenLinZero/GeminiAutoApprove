@@ -91,4 +91,61 @@ final class StabilityTests: XCTestCase {
         XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.cannotComplete))
         XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.invalidUIElement))
     }
+
+    func testShouldRunBackgroundPollRequiresEnabledLiveBackgroundIdleWithoutPendingTimer() {
+        XCTAssertTrue(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true,
+                dryRun: false,
+                isFrontmost: false,
+                schedulerState: .idle,
+                hasPendingSchedulerTimer: false
+            )
+        )
+        XCTAssertFalse(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: false,
+                dryRun: false,
+                isFrontmost: false,
+                schedulerState: .idle,
+                hasPendingSchedulerTimer: false
+            )
+        )
+        XCTAssertFalse(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true,
+                dryRun: true,
+                isFrontmost: false,
+                schedulerState: .idle,
+                hasPendingSchedulerTimer: false
+            )
+        )
+        XCTAssertFalse(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true,
+                dryRun: false,
+                isFrontmost: true,
+                schedulerState: .idle,
+                hasPendingSchedulerTimer: false
+            )
+        )
+        XCTAssertFalse(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true,
+                dryRun: false,
+                isFrontmost: false,
+                schedulerState: .cooldown(until: ContinuousClock.now),
+                hasPendingSchedulerTimer: false
+            )
+        )
+        XCTAssertFalse(
+            GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true,
+                dryRun: false,
+                isFrontmost: false,
+                schedulerState: .idle,
+                hasPendingSchedulerTimer: true
+            )
+        )
+    }
 }
