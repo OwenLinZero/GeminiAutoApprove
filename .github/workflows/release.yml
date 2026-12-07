@@ -64,15 +64,34 @@ jobs:
         run: |
           set -euo pipefail
           build_num="$(defaults read "$(pwd)/.build/GeminiAutoApprove.app/Contents/Info" CFBundleVersion)"
+          changelog_section=""
+          if [ -f CHANGELOG.md ]; then
+            changelog_section="$(awk '
+              /^## / { if (found) exit; found=1; next }
+              found { lines[++n] = $0 }
+              END {
+                start = 1
+                while (start <= n && lines[start] == "") start++
+                end = n
+                while (end >= start && lines[end] == "") end--
+                for (i = start; i <= end; i++) print lines[i]
+              }
+            ' CHANGELOG.md)"
+          fi
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
-          cat > "$notes_file" <<EOF
-          ## GeminiAutoApprove ${TAG_NAME#v} (Build ${build_num})
-
-          ### 校验
-          - \`${DMG_NAME}\` (Apple Silicon / macOS 13+)
-          - SHA-256: \`${SHA256}\`
-          EOF
+          {
+            echo "## GeminiAutoApprove ${TAG_NAME#v} (Build ${build_num})"
+            if [ -n "$changelog_section" ]; then
+              echo ""
+              echo "### 更新日志"
+              printf '%s\n' "$changelog_section"
+            fi
+            echo ""
+            echo "### 校验"
+            echo "- \`${DMG_NAME}\` (Apple Silicon / macOS 13+)"
+            echo "- SHA-256: \`${SHA256}\`"
+          } > "$notes_file"
           gh release create "$TAG_NAME" "$DMG_PATH" \
             --title "GeminiAutoApprove ${TAG_NAME#v} (Build ${build_num})" \
             --notes-file "$notes_file"
