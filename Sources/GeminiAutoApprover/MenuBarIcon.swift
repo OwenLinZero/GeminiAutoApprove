@@ -1,7 +1,7 @@
 import AppKit
 
 enum MenuBarIcon {
-    static func image(isActive: Bool) -> NSImage {
+    static func image(isActive: Bool, hasIssue: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             let center = NSPoint(x: 7.5, y: 10)
@@ -31,7 +31,7 @@ enum MenuBarIcon {
                 controlPoint2: NSPoint(x: center.x - innerRadius, y: center.y + innerRadius)
             )
             star.close()
-            (isActive ? NSColor.labelColor : .black).setFill()
+            (isActive || hasIssue ? NSColor.labelColor : .black).setFill()
             star.fill()
 
             let check = NSBezierPath()
@@ -42,12 +42,19 @@ enum MenuBarIcon {
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
 
-            let checkColor = isActive ? NSColor(srgbRed: 0.13, green: 0.77, blue: 0.37, alpha: 1) : .black
+            let checkColor: NSColor
+            if hasIssue {
+                checkColor = NSColor(srgbRed: 0.96, green: 0.52, blue: 0.12, alpha: 1)
+            } else if isActive {
+                checkColor = NSColor(srgbRed: 0.13, green: 0.77, blue: 0.37, alpha: 1)
+            } else {
+                checkColor = .black
+            }
             checkColor.setStroke()
             check.stroke()
             return true
         }
-        image.isTemplate = !isActive
+        image.isTemplate = !isActive && !hasIssue
         return image
     }
 }

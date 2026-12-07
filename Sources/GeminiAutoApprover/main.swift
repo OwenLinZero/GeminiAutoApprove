@@ -1,24 +1,10 @@
 import AppKit
 
-private let timestamp = ISO8601DateFormatter()
-private let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Logs/GeminiAutoApprover", isDirectory: true)
-private let localLog = LocalLog(directory: logDirectory)
-private let sampleStore = CardSampleStore(directory: logDirectory.appendingPathComponent("CardSamples", isDirectory: true)) { message in
-    DispatchQueue.main.async { log(message) }
-}
-
-func log(_ message: String) {
-    let line = "\(timestamp.string(from: Date())) \(message)"
-    print(line)
-    fflush(stdout)
-    localLog.append(line)
-}
-
 final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults: UserDefaults
     private let monitor: GeminiMonitor
     private var statusItem: NSStatusItem?
+    private var issueItem: NSMenuItem?
     private var toggleItem: NSMenuItem?
     private var durationItem: NSMenuItem?
     private var remainingItem: NSMenuItem?
@@ -31,7 +17,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     init(defaults: UserDefaults = .standard, dryRun: Bool = false) {
         self.defaults = defaults
         let choice = MonitoringDuration(savedValue: defaults.string(forKey: MonitoringDuration.preferenceKey))
-        monitor = GeminiMonitor(duration: choice, samples: sampleStore, dryRun: dryRun)
+        monitor = GeminiMonitor(duration: choice, samples: AppLog.samples, dryRun: dryRun)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,6 +25,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.autosaveName = "GeminiAutoApprover"
         let menu = NSMenu()
         menu.delegate = self
+        let issue = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        issue.isHidden = true
+        menu.addItem(issue)
         let toggle = NSMenuItem(title: "", action: #selector(toggleMonitoring), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
@@ -66,6 +55,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
         statusItem.menu = menu
         self.statusItem = statusItem
+        self.issueItem = issue
         self.toggleItem = toggle
         self.durationItem = duration
         self.remainingItem = remaining
@@ -105,7 +95,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func render() {
-        let state = monitor.enabled ? "运行中" : "已暂停"
+        let issue = monitor.issue
+        issueItem?.isHidden = issue == nil
+        issueItem?.title = issue.map { "异常：\($0.summary)" } ?? ""
+        let state: String
+        if let issue {
+            state = "异常（\(issue.summary)）"
+        } else {
+            state = monitor.enabled ? "运行中" : "已暂停"
+        }
         let title = monitor.enabled ? "暂停监听" : "开启监听"
         let mode = monitor.dryRun ? " · 只读观察" : " · 自动通过"
         toggleItem?.title = (hasHotKey ? "\(title)  \(GlobalHotKey.Shortcut.toggle.display)" : title) + mode
@@ -116,7 +114,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateCountdown()
         let description = "GeminiAutoApprove · \(state)\(mode)"
         if let button = statusItem?.button {
-            let image = MenuBarIcon.image(isActive: monitor.enabled)
+            let image = MenuBarIcon.image(isActive: monitor.enabled, hasIssue: issue != nil)
             image.accessibilityDescription = description
             button.image = image
             button.imagePosition = .imageOnly
@@ -153,6 +151,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isTrackingMenu = true
+        monitor.checkAccessibilityHealth()
         monitor.expireIfNeeded()
         updateCountdown()
         log("已打开控制菜单")
@@ -165,17 +164,17 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openLog() {
-        localLog.flush()
-        if NSWorkspace.shared.open(localLog.fileURL) { return }
+        AppLog.local.flush()
+        if NSWorkspace.shared.open(AppLog.local.fileURL) { return }
         let alert = NSAlert()
         alert.messageText = "无法打开本地日志"
-        alert.informativeText = localLog.fileURL.path
+        alert.informativeText = AppLog.local.fileURL.path
         alert.runModal()
     }
 
     @objc private func openCardSamples() {
-        sampleStore.flush()
-        let directory = sampleStore.directory
+        AppLog.samples.flush()
+        let directory = AppLog.samples.directory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                   attributes: [.posixPermissions: 0o700])
         if NSWorkspace.shared.open(directory) { return }
@@ -194,9 +193,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey?.unregister()
         menuHotKey?.unregister()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
-        sampleStore.flush()
+        AppLog.samples.flush()
         log("已退出")
-        localLog.flush()
+        AppLog.local.flush()
     }
 }
 
@@ -211,8 +210,23 @@ guard arguments.isEmpty || arguments == ["--dry-run"] else {
     exit(EXIT_FAILURE)
 }
 
+let instanceLock: SingleInstanceLock?
+do {
+    instanceLock = try SingleInstanceLock.acquire(in: AppLog.directory)
+} catch {
+    FileHandle.standardError.write(Data("GeminiAutoApprove 单实例锁初始化失败：\(error.localizedDescription)\n".utf8))
+    exit(EXIT_FAILURE)
+}
+guard let instanceLock else {
+    let message = "已有 GeminiAutoApprove 实例正在运行，本次启动已退出。"
+    log(message)
+    AppLog.local.flush()
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(EXIT_FAILURE)
+}
+
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
 let delegate = MenuBarApp(dryRun: arguments == ["--dry-run"])
 application.delegate = delegate
-withExtendedLifetime(delegate) { application.run() }
+withExtendedLifetime((delegate, instanceLock)) { application.run() }

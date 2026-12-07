@@ -118,16 +118,37 @@ struct RetryBudget {
     }
 }
 
+enum MonitorIssue: Equatable {
+    case accessibilityRevoked
+    case pressFailed(Int32)
+    case gateCapacityReached
+
+    var summary: String {
+        switch self {
+        case .accessibilityRevoked:
+            return "辅助功能权限已撤销，请重新授权"
+        case .pressFailed(let code):
+            return "点击返回失败（\(code)），请人工处理"
+        case .gateCapacityReached:
+            return "未解决会话已达上限（\(AttemptGate.historyLimit)）"
+        }
+    }
+}
+
 final class GeminiMonitor {
     private static let retryDelays = [1, 2, 4, 8]
     let dryRun: Bool
     private(set) var duration: MonitoringDuration
+    private(set) var issue: MonitorIssue?
     var onStateChange: (() -> Void)?
     var enabled: Bool { session != nil }
     var remainingSeconds: Int64? { session?.remainingSeconds(at: clock.now) }
     private let clock = ContinuousClock()
+    private let isTrusted: () -> Bool
+    private let promptForTrust: () -> Bool
     private var session: MonitoringSession?
     private var expirationTask: Task<Void, Never>?
+    private var healthTimer: Timer?
     private let matcher = CardMatcher()
     private let samples: CardSampleStore
     private let workspace = NSWorkspace.shared
@@ -143,26 +164,41 @@ final class GeminiMonitor {
     private var scanRetry = RetryBudget()
     private var lastStatus: String?
 
-    init(duration: MonitoringDuration = .defaultChoice, samples: CardSampleStore, dryRun: Bool = false) {
+    init(
+        duration: MonitoringDuration = .defaultChoice,
+        samples: CardSampleStore,
+        dryRun: Bool = false,
+        isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
+        promptForTrust: @escaping () -> Bool = {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+    ) {
         self.duration = duration
         self.samples = samples
         self.dryRun = dryRun
+        self.isTrusted = isTrusted
+        self.promptForTrust = promptForTrust
     }
 
     func toggle() {
         if enabled {
             if expireIfNeeded() { return }
+            issue = nil
             stop()
             log("已暂停")
             return
         }
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        guard AXIsProcessTrustedWithOptions([key: true] as CFDictionary) else {
+        guard promptForTrust() else {
+            issue = .accessibilityRevoked
+            onStateChange?()
             log("辅助功能权限缺失。请授权启动终端或应用，然后重新开启。")
             return
         }
+        issue = nil
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.6)
         startSession()
+        startHealthTimer()
         onStateChange?()
         log("开始监听（\(dryRun ? "只读观察" : "自动全量通过")） · \(duration.label)")
         subscribeToWorkspace()
@@ -206,12 +242,36 @@ final class GeminiMonitor {
         return true
     }
 
+    private func startHealthTimer() {
+        healthTimer?.invalidate()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            _ = self?.checkAccessibilityHealth()
+        }
+        healthTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @discardableResult
+    func checkAccessibilityHealth() -> Bool {
+        guard enabled else { return true }
+        guard isTrusted() else {
+            stop()
+            issue = .accessibilityRevoked
+            log("辅助功能权限已被撤销，已自动暂停监听，请重新授权后开启")
+            onStateChange?()
+            return false
+        }
+        return true
+    }
+
     func stop() {
         let wasEnabled = enabled
         session = nil
         gate = AttemptGate()
         expirationTask?.cancel()
         expirationTask = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
         for token in workspaceTokens { workspace.notificationCenter.removeObserver(token) }
         workspaceTokens.removeAll()
         detach()
@@ -255,7 +315,7 @@ final class GeminiMonitor {
     }
 
     private func reconcile(reason: String, launchAttempt: Int = 0) {
-        guard enabled, !expireIfNeeded() else { return }
+        guard enabled, checkAccessibilityHealth(), !expireIfNeeded() else { return }
         let apps = runningGeminiApplications()
         guard apps.count == 1, let app = apps.first else {
             detach()
@@ -342,15 +402,50 @@ final class GeminiMonitor {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func currentWindow(of app: AXUIElement) -> AXUIElement? {
+    private func allWindows(of app: AXUIElement) -> [AXUIElement]? {
         let (result, value) = readAttribute(app, kAXWindowsAttribute)
-        guard result == .success, let windows = value as? [AXUIElement] else { return nil }
+        guard result == .success else { return nil }
+        return value as? [AXUIElement]
+    }
+
+    private func currentWindow(of app: AXUIElement) -> AXUIElement? {
+        guard let windows = allWindows(of: app) else { return nil }
         if let focused = AX.element(app, kAXFocusedWindowAttribute), windows.contains(focused) { return focused }
         return windows.count == 1 ? windows.first : nil
     }
 
+    static func shouldRetryTransiently(_ scan: CardScan) -> Bool {
+        switch scan {
+        case .unavailable:
+            return true
+        case .manual(_, let sample):
+            return sample?.controls == .missing
+        case .clear, .pending:
+            return false
+        }
+    }
+
+    func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {
+        if !canPress {
+            return ("允许按钮暂不可用，等待重试", true)
+        }
+        if dryRun {
+            return ("允许按钮可用 · 只读观察", false)
+        }
+        let pressResult = pressAction()
+        if pressResult == .success {
+            return ("已触发允许点击", false)
+        }
+        issue = .pressFailed(pressResult.rawValue)
+        onStateChange?()
+        return ("点击返回失败（\(pressResult.rawValue)）", false)
+    }
+
     private func scan(reason: String) {
-        guard enabled, !expireIfNeeded(), let observation else { return }
+        guard enabled, checkAccessibilityHealth(), !expireIfNeeded(), let observation else { return }
+        if let windows = allWindows(of: observation.application) {
+            gate.pruneUnresolved(keepingWindows: Set(windows))
+        }
         let window = currentWindow(of: observation.application)
         let transcript = window.flatMap { matcher.transcript(in: $0) }
         observation.rebind(window: window, transcript: transcript)
@@ -362,6 +457,7 @@ final class GeminiMonitor {
         }
         guard let window, let transcript else {
             status("未定位到唯一 Gemini 活动消息列表", reason: reason)
+            scheduleTransientRetry("消息列表补扫")
             return
         }
         let conversation = Conversation(window: window, title: AX.text(window, kAXTitleAttribute))
@@ -383,14 +479,18 @@ final class GeminiMonitor {
                     return
                 }
                 gate.clear(in: conversation)
-                status(dryRun ? "原消息已结束等待 · 只读观察" : "原消息已结束等待", reason: reason)
+                status(dryRun ? "卡片结束等待确认 · 只读观察" : "卡片结束等待确认", reason: reason)
                 return
             }
             status("当前消息无待确认卡片", reason: reason)
         case .manual(let message, let sample):
-            scanRetry.reset()
             if let sample { samples.record(sample) }
             status(message, reason: reason)
+            if Self.shouldRetryTransiently(result) {
+                scheduleTransientRetry("卡片挂载补扫")
+            } else {
+                scanRetry.reset()
+            }
         case .pending(let card, let content, let permission, let sample):
             samples.record(sample)
             report(card, content: content, permission: permission, in: conversation, app: observation.application, reason: reason)
@@ -404,8 +504,15 @@ final class GeminiMonitor {
 
     private func report(_ card: CardIdentity, content: CardContent, permission: PermissionCard, in conversation: Conversation,
                         app: AXUIElement, reason: String) {
-        guard gate.canConsider(card, in: conversation) else {
-            status("跳过已观察卡片或身份不明确的后续卡片", reason: reason)
+        if let blockReason = gate.considerationBlockReason(card, in: conversation) {
+            switch blockReason {
+            case .alreadyAttempted, .sameRowRedraw:
+                status("跳过已观察卡片或身份不明确的后续卡片", reason: reason)
+            case .capacityReached:
+                issue = .gateCapacityReached
+                onStateChange?()
+                status("未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话", reason: reason)
+            }
             return
         }
         let cooldown = gate.cooldownRemaining
@@ -419,6 +526,7 @@ final class GeminiMonitor {
               case .pending(let current, let reread, _, _) = matcher.scan(transcript),
               current == card, reread == content else {
             status("卡片二次校验未通过", reason: reason)
+            scheduleTransientRetry("二次校验补扫")
             return
         }
         let previousIsRetired = gate.previous(in: conversation).map {
@@ -431,25 +539,21 @@ final class GeminiMonitor {
         guard currentWindow(of: app) == window,
               AX.text(window, kAXTitleAttribute) == conversation.title else {
             status("卡片二次校验未通过", reason: reason)
+            scheduleTransientRetry("二次校验补扫")
             return
         }
         let canPress = AX.canPress(current.button)
         // Synchronous AX reads can outlast the session deadline.
         guard enabled, !expireIfNeeded() else { return }
-        if !dryRun && !canPress {
-            status("允许按钮暂不可用，等待重试", reason: reason)
+        let result = recordPressOutcome(canPress: canPress) { AX.press(current.button) }
+        if result.shouldRetry {
+            status(result.outcome, reason: reason)
             scheduleTransientRetry("按钮就绪补扫")
             return
         }
         scanRetry.reset()
         gate.record(current, in: conversation)
-        let outcome: String
-        if dryRun {
-            outcome = canPress ? "允许按钮可用 · 只读观察" : "允许按钮暂不可用 · 只读观察"
-        } else {
-            let pressResult = AX.press(current.button)
-            outcome = pressResult == .success ? "已自动允许" : "自动允许失败（\(pressResult.rawValue)）"
-        }
+        let outcome = result.outcome
         let category = permission.category?.label ?? "未归类"
         let displayCategory = permission.category == .mcp && permission.evidence == .cardText ? "\(category)（候选）" : category
         var fields = ["待确认卡片 · \(displayCategory)"]
