@@ -1,0 +1,246 @@
+import Foundation
+
+enum SchedulerState: Equatable {
+    case idle
+    case switchingTo(targetID: String, returnTo: String?, startedAt: ContinuousClock.Instant)
+    case awaitingCard(targetID: String, returnTo: String?, enteredAt: ContinuousClock.Instant)
+    case returningTo(originID: String, startedAt: ContinuousClock.Instant)
+    case cooldown(until: ContinuousClock.Instant)
+}
+
+enum SchedulerAction: Equatable {
+    case none
+    case pressConversation(sessionID: String, logMessage: String)
+    case scheduleCheck(after: TimeInterval)
+    case logOnly(String)
+}
+
+struct ConversationScheduler {
+    static let defaultSwitchTimeout: Duration = .milliseconds(1_500)
+    static let defaultAwaitCardTimeout: Duration = .milliseconds(2_500)
+    static let defaultReturnTimeout: Duration = .milliseconds(1_500)
+    static let defaultTargetCooldown: Duration = .seconds(10)
+    static let defaultGlobalCooldown: Duration = .milliseconds(500)
+
+    private(set) var state: SchedulerState = .idle
+    private var targetCooldowns: [String: ContinuousClock.Instant] = [:]
+
+    let switchTimeout: Duration
+    let awaitCardTimeout: Duration
+    let returnTimeout: Duration
+    let targetCooldown: Duration
+    let globalCooldown: Duration
+    private let now: () -> ContinuousClock.Instant
+
+    init(
+        switchTimeout: Duration = defaultSwitchTimeout,
+        awaitCardTimeout: Duration = defaultAwaitCardTimeout,
+        returnTimeout: Duration = defaultReturnTimeout,
+        targetCooldown: Duration = defaultTargetCooldown,
+        globalCooldown: Duration = defaultGlobalCooldown,
+        now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
+        self.switchTimeout = switchTimeout
+        self.awaitCardTimeout = awaitCardTimeout
+        self.returnTimeout = returnTimeout
+        self.targetCooldown = targetCooldown
+        self.globalCooldown = globalCooldown
+        self.now = now
+    }
+
+    mutating func reset() {
+        state = .idle
+        targetCooldowns.removeAll()
+    }
+
+    func isAwaitingCard(for sessionID: String?) -> Bool {
+        guard case .awaitingCard(let targetID, _, _) = state else { return false }
+        guard let sessionID else { return true }
+        return sessionID == targetID
+    }
+
+    func isTargetCoolingDown(_ targetID: String) -> Bool {
+        guard let until = targetCooldowns[targetID] else { return false }
+        return now() < until
+    }
+
+    mutating func tick(
+        selectedID: String?,
+        backgroundCandidateIDs: [String],
+        hasActiveCardInCurrentSession: Bool,
+        dryRun: Bool,
+        idleGate: UserIdleGate
+    ) -> SchedulerAction {
+        if dryRun {
+            if state != .idle { state = .idle }
+            return .none
+        }
+
+        let current = now()
+        pruneCooldowns(at: current)
+
+        if case .cooldown(let until) = state {
+            if current < until {
+                guard !backgroundCandidateIDs.isEmpty else { return .none }
+                return .scheduleCheck(after: remainingSeconds(from: current, to: until))
+            }
+            state = .idle
+        }
+
+        switch state {
+        case .idle:
+            guard !hasActiveCardInCurrentSession else { return .none }
+            guard let targetID = backgroundCandidateIDs.first(where: { !isCoolingDown($0, at: current) }) else {
+                if let nextReady = earliestCooldownExpiry(for: backgroundCandidateIDs, at: current) {
+                    return .scheduleCheck(after: remainingSeconds(from: current, to: nextReady))
+                }
+                return .none
+            }
+            switch idleGate.decision() {
+            case .deferUntilIdle(let retryAfter):
+                return .scheduleCheck(after: retryAfter)
+            case .allow:
+                let returnTo = (selectedID != targetID) ? selectedID : nil
+                state = .switchingTo(targetID: targetID, returnTo: returnTo, startedAt: current)
+                return .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话")
+            }
+
+        case .switchingTo(let targetID, let returnTo, let startedAt):
+            if idleGate.isUserActivelyUsingGemini {
+                state = .idle
+                return .logOnly("检测到用户正在操作，已中止后台切换")
+            }
+            if let selectedID, selectedID != targetID, selectedID != returnTo {
+                state = .idle
+                return .logOnly("检测到手动切换至其他会话，已中止本轮后台调度")
+            }
+            if selectedID == targetID {
+                state = .awaitingCard(targetID: targetID, returnTo: returnTo, enteredAt: current)
+                return .scheduleCheck(after: seconds(of: awaitCardTimeout))
+            }
+            let deadline = startedAt + switchTimeout
+            if current >= deadline {
+                targetCooldowns[targetID] = current + targetCooldown
+                return beginReturn(
+                    originID: returnTo,
+                    at: current,
+                    logMessage: "后台会话切换超时，正在切回原会话并进入冷却",
+                    noOriginLog: "后台会话切换超时，已进入冷却"
+                )
+            }
+            return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
+
+        case .awaitingCard(let targetID, let returnTo, let enteredAt):
+            if idleGate.isUserActivelyUsingGemini {
+                state = .idle
+                return .logOnly("检测到用户正在操作，已中止后台等待")
+            }
+            if let selectedID, selectedID != targetID, selectedID != returnTo {
+                state = .idle
+                return .logOnly("检测到手动切换至其他会话，已中止本轮后台调度")
+            }
+            let deadline = enteredAt + awaitCardTimeout
+            if current >= deadline {
+                targetCooldowns[targetID] = current + targetCooldown
+                return beginReturn(
+                    originID: returnTo,
+                    at: current,
+                    logMessage: "后台会话等待超时，正在切回原会话并进入冷却",
+                    noOriginLog: "后台会话等待超时，已进入冷却"
+                )
+            }
+            return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
+
+        case .returningTo(let originID, let startedAt):
+            if idleGate.isUserActivelyUsingGemini {
+                state = .idle
+                return .logOnly("检测到用户正在操作，已结束切回流程")
+            }
+            if selectedID == originID {
+                state = .cooldown(until: current + globalCooldown)
+                return .logOnly("已切回原会话")
+            }
+            let deadline = startedAt + returnTimeout
+            if current >= deadline {
+                state = .cooldown(until: current + globalCooldown)
+                return .logOnly("切回原会话超时，已进入冷却")
+            }
+            return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
+
+        case .cooldown:
+            return .none
+        }
+    }
+
+    mutating func finishTargetAttempt(succeeded: Bool) -> SchedulerAction {
+        guard case .awaitingCard(let targetID, let returnTo, _) = state else {
+            return .none
+        }
+        let current = now()
+        targetCooldowns[targetID] = current + targetCooldown
+        return beginReturn(
+            originID: returnTo,
+            at: current,
+            logMessage: succeeded ? "后台审批已处理，正在切回原会话" : "后台审批未通过或失败，正在切回原会话并进入冷却",
+            noOriginLog: succeeded ? "后台审批已处理，已进入冷却" : "后台审批未通过或失败，已进入冷却"
+        )
+    }
+
+    mutating func handlePressFailure() {
+        let current = now()
+        switch state {
+        case .switchingTo(let targetID, _, _):
+            targetCooldowns[targetID] = current + targetCooldown
+            state = .cooldown(until: current + globalCooldown)
+        case .awaitingCard(let targetID, _, _):
+            targetCooldowns[targetID] = current + targetCooldown
+            state = .cooldown(until: current + globalCooldown)
+        case .returningTo:
+            state = .cooldown(until: current + globalCooldown)
+        case .idle, .cooldown:
+            break
+        }
+    }
+
+    private mutating func beginReturn(
+        originID: String?,
+        at current: ContinuousClock.Instant,
+        logMessage: String,
+        noOriginLog: String
+    ) -> SchedulerAction {
+        if let originID {
+            state = .returningTo(originID: originID, startedAt: current)
+            return .pressConversation(sessionID: originID, logMessage: logMessage)
+        }
+        state = .cooldown(until: current + globalCooldown)
+        return .logOnly(noOriginLog)
+    }
+
+    private mutating func pruneCooldowns(at current: ContinuousClock.Instant) {
+        targetCooldowns = targetCooldowns.filter { $0.value > current }
+    }
+
+    private func isCoolingDown(_ targetID: String, at current: ContinuousClock.Instant) -> Bool {
+        guard let until = targetCooldowns[targetID] else { return false }
+        return current < until
+    }
+
+    private func earliestCooldownExpiry(
+        for candidateIDs: [String],
+        at current: ContinuousClock.Instant
+    ) -> ContinuousClock.Instant? {
+        candidateIDs.compactMap { id -> ContinuousClock.Instant? in
+            guard let until = targetCooldowns[id], until > current else { return nil }
+            return until
+        }.min()
+    }
+
+    private func remainingSeconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> TimeInterval {
+        max(0.05, seconds(of: end - start))
+    }
+
+    private func seconds(of duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+}

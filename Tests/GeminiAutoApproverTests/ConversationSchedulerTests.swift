@@ -1,0 +1,294 @@
+import Foundation
+import XCTest
+@testable import GeminiAutoApprover
+
+final class ConversationSchedulerTests: XCTestCase {
+    private let originID = "sidebar.conversation.c_origin00000001"
+    private let targetID = "sidebar.conversation.c_target00000002"
+    private let thirdID = "sidebar.conversation.c_third000000003"
+
+    func testFullFiveStateLifecycle() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 0 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        XCTAssertEqual(scheduler.state, .idle)
+
+        // 1. idle -> switchingTo
+        let step1 = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(step1, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
+        XCTAssertEqual(scheduler.state, .switchingTo(targetID: targetID, returnTo: originID, startedAt: now))
+
+        // 2. switchingTo -> awaitingCard
+        now += .milliseconds(200)
+        let step2 = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(scheduler.state, .awaitingCard(targetID: targetID, returnTo: originID, enteredAt: now))
+        if case .scheduleCheck(let delay) = step2 {
+            XCTAssertEqual(delay, 2.5, accuracy: 0.01)
+        } else {
+            XCTFail("Expected scheduleCheck after entering awaitingCard, got \(step2)")
+        }
+
+        // 3. awaitingCard -> returningTo (after approval succeeds)
+        now += .milliseconds(300)
+        let step3 = scheduler.finishTargetAttempt(succeeded: true)
+        XCTAssertEqual(step3, .pressConversation(sessionID: originID, logMessage: "后台审批已处理，正在切回原会话"))
+        XCTAssertEqual(scheduler.state, .returningTo(originID: originID, startedAt: now))
+        XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
+
+        // 4. returningTo -> cooldown
+        now += .milliseconds(200)
+        let step4 = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(step4, .logOnly("已切回原会话"))
+        XCTAssertEqual(scheduler.state, .cooldown(until: now + ConversationScheduler.defaultGlobalCooldown))
+
+        // 5. cooldown -> idle
+        now += .milliseconds(600)
+        let step5 = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(step5, .none)
+        XCTAssertEqual(scheduler.state, .idle)
+    }
+
+    func testAwaitTimeoutAndFailureForceReturnWithTenSecondAntiPingPongCooldown() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 0 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        // Switch and arrive at target
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+
+        // Advance past 2.5s awaitCardTimeout -> must force return to originID + 10s target cooldown
+        now += .milliseconds(2_600)
+        let timeoutAction = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(
+            timeoutAction,
+            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时，正在切回原会话并进入冷却")
+        )
+        XCTAssertEqual(scheduler.state, .returningTo(originID: originID, startedAt: now))
+        XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
+
+        // Return lands and global cooldown expires, but targetID is still within 10s cooldown
+        now += .milliseconds(200)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .seconds(5)
+        let blockedByCooldown = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        if case .scheduleCheck = blockedByCooldown {
+            XCTAssertEqual(scheduler.state, .idle)
+        } else {
+            XCTFail("Expected targetID to stay blocked during 10s cooldown, got \(blockedByCooldown)")
+        }
+
+        // After 10s cooldown expires, targetID can be retried; if attempt fails, must return and re-cooldown
+        now += .seconds(6)
+        let retrySwitch = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(retrySwitch, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
+
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        let failureReturn = scheduler.finishTargetAttempt(succeeded: false)
+        XCTAssertEqual(
+            failureReturn,
+            .pressConversation(sessionID: originID, logMessage: "后台审批未通过或失败，正在切回原会话并进入冷却")
+        )
+        XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
+    }
+
+    func testUserIdleGateDefersWhenFrontmostAndActiveAllowsWhenIdleOrBackground() {
+        let now = ContinuousClock.now
+
+        // Frontmost + active (< 3.0s) -> defer
+        let activeGate = UserIdleGate(isGeminiFrontmost: { true }, idleSeconds: { 1.2 })
+        XCTAssertTrue(activeGate.isUserActivelyUsingGemini)
+        if case .deferUntilIdle(let retryAfter) = activeGate.decision() {
+            XCTAssertEqual(retryAfter, 1.8, accuracy: 0.01)
+        } else {
+            XCTFail("Expected deferUntilIdle when frontmost and idle < 3.0s")
+        }
+
+        var scheduler = ConversationScheduler(now: { now })
+        let deferredAction = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: activeGate
+        )
+        if case .scheduleCheck(let delay) = deferredAction {
+            XCTAssertEqual(delay, 1.8, accuracy: 0.01)
+            XCTAssertEqual(scheduler.state, .idle)
+        } else {
+            XCTFail("Expected deferred scheduleCheck, got \(deferredAction)")
+        }
+
+        // Frontmost + idle (>= 3.0s) -> allow
+        let idleFrontmostGate = UserIdleGate(isGeminiFrontmost: { true }, idleSeconds: { 3.0 })
+        XCTAssertFalse(idleFrontmostGate.isUserActivelyUsingGemini)
+        XCTAssertEqual(idleFrontmostGate.decision(), .allow)
+
+        let allowedFrontmost = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: idleFrontmostGate
+        )
+        XCTAssertEqual(allowedFrontmost, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
+
+        // Manual switch to a third session aborts to idle
+        let aborted = scheduler.tick(
+            selectedID: thirdID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: idleFrontmostGate
+        )
+        XCTAssertEqual(aborted, .logOnly("检测到手动切换至其他会话，已中止本轮后台调度"))
+        XCTAssertEqual(scheduler.state, .idle)
+
+        // Background Gemini -> allow even if user is typing in another app (idle = 0.1s)
+        let backgroundGate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 0.1 })
+        XCTAssertFalse(backgroundGate.isUserActivelyUsingGemini)
+        XCTAssertEqual(backgroundGate.decision(), .allow)
+    }
+
+    func testDryRunNeverTriggersSidebarSwitch() {
+        let now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        let action = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: true,
+            idleGate: gate
+        )
+        XCTAssertEqual(action, .none)
+        XCTAssertEqual(scheduler.state, .idle)
+    }
+
+    func testMonitorResetOnPauseAndAccessibilityRevocation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let samples = CardSampleStore(directory: dir)
+
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var seededScheduler = ConversationScheduler(now: { now })
+        _ = seededScheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertNotEqual(seededScheduler.state, .idle)
+
+        // 1. Pause (stop) resets scheduler to .idle
+        var trusted = true
+        let monitor = GeminiMonitor(
+            duration: .fifteenMinutes,
+            samples: samples,
+            dryRun: true,
+            idleGate: gate,
+            scheduler: seededScheduler,
+            isTrusted: { trusted },
+            promptForTrust: { true }
+        )
+        XCTAssertNotEqual(monitor.schedulerState, .idle)
+        monitor.stop()
+        XCTAssertEqual(monitor.schedulerState, .idle)
+
+        // 2. Accessibility revocation resets scheduler to .idle
+        now += .seconds(1)
+        var secondScheduler = ConversationScheduler(now: { now })
+        _ = secondScheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        let monitor2 = GeminiMonitor(
+            duration: .fifteenMinutes,
+            samples: samples,
+            dryRun: true,
+            idleGate: gate,
+            scheduler: secondScheduler,
+            isTrusted: { trusted },
+            promptForTrust: { true }
+        )
+        monitor2.toggle()
+        trusted = false
+        XCTAssertFalse(monitor2.checkAccessibilityHealth())
+        XCTAssertEqual(monitor2.schedulerState, .idle)
+    }
+}

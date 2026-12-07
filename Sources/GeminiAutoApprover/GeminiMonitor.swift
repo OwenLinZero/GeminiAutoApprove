@@ -151,12 +151,16 @@ final class GeminiMonitor {
     var onStateChange: (() -> Void)?
     var enabled: Bool { session != nil }
     var remainingSeconds: Int64? { session?.remainingSeconds(at: clock.now) }
+    var schedulerState: SchedulerState { scheduler.state }
     private let clock = ContinuousClock()
     private let isTrusted: () -> Bool
     private let promptForTrust: () -> Bool
+    private let idleGate: UserIdleGate
+    private var scheduler: ConversationScheduler
     private var session: MonitoringSession?
     private var expirationTask: Task<Void, Never>?
     private var healthTimer: Timer?
+    private var schedulerTimer: Timer?
     private let matcher = CardMatcher()
     private let sidebarMatcher = SidebarMatcher()
     private let samples: CardSampleStore
@@ -178,6 +182,8 @@ final class GeminiMonitor {
         duration: MonitoringDuration = .defaultChoice,
         samples: CardSampleStore,
         dryRun: Bool = false,
+        idleGate: UserIdleGate = UserIdleGate(),
+        scheduler: ConversationScheduler = ConversationScheduler(),
         isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
         promptForTrust: @escaping () -> Bool = {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -187,6 +193,8 @@ final class GeminiMonitor {
         self.duration = duration
         self.samples = samples
         self.dryRun = dryRun
+        self.idleGate = idleGate
+        self.scheduler = scheduler
         self.isTrusted = isTrusted
         self.promptForTrust = promptForTrust
     }
@@ -282,6 +290,9 @@ final class GeminiMonitor {
         expirationTask = nil
         healthTimer?.invalidate()
         healthTimer = nil
+        schedulerTimer?.invalidate()
+        schedulerTimer = nil
+        scheduler.reset()
         for token in workspaceTokens { workspace.notificationCenter.removeObserver(token) }
         workspaceTokens.removeAll()
         detach()
@@ -314,6 +325,9 @@ final class GeminiMonitor {
         resetRegistrationRetry()
         pendingScan?.invalidate()
         pendingScan = nil
+        schedulerTimer?.invalidate()
+        schedulerTimer = nil
+        scheduler.reset()
         pendingEvents.removeAll()
         scanRetry.reset()
         lastBackgroundAttentionCount = 0
@@ -469,11 +483,15 @@ final class GeminiMonitor {
             return
         }
         let attentionCount = sidebar?.backgroundNeedingAttention.count ?? 0
-        if attentionCount != lastBackgroundAttentionCount {
-            lastBackgroundAttentionCount = attentionCount
-            if attentionCount > 0 {
-                log("[\(reason)] 检测到后台待审批会话（数量：\(attentionCount)，仅观察，暂未切换）")
+        if dryRun {
+            if attentionCount != lastBackgroundAttentionCount {
+                lastBackgroundAttentionCount = attentionCount
+                if attentionCount > 0 {
+                    log("[\(reason)] 检测到后台待审批会话（数量：\(attentionCount)，仅观察，暂未切换）")
+                }
             }
+        } else {
+            lastBackgroundAttentionCount = attentionCount
         }
         guard let window, let transcript else {
             status("未定位到唯一 Gemini 活动消息列表", reason: reason)
@@ -487,6 +505,27 @@ final class GeminiMonitor {
         )
         let result = matcher.scan(transcript)
         guard enabled, !expireIfNeeded() else { return }
+
+        let hasActiveCard: Bool
+        if case .pending = result {
+            hasActiveCard = true
+        } else {
+            hasActiveCard = false
+        }
+        let schedulerAction = scheduler.tick(
+            selectedID: sidebar?.selected?.sessionID,
+            backgroundCandidateIDs: sidebar?.backgroundNeedingAttention.map(\.sessionID) ?? [],
+            hasActiveCardInCurrentSession: hasActiveCard,
+            dryRun: dryRun,
+            idleGate: idleGate
+        )
+        if executeSchedulerAction(schedulerAction, sidebar: sidebar, reason: reason) {
+            return
+        }
+        if case .returningTo = scheduler.state {
+            return
+        }
+
         switch result {
         case .unavailable:
             status("消息树暂不可读", reason: reason)
@@ -514,10 +553,68 @@ final class GeminiMonitor {
                 scheduleTransientRetry("卡片挂载补扫")
             } else {
                 scanRetry.reset()
+                if scheduler.isAwaitingCard(for: conversation.sessionID) {
+                    let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                    _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+                }
             }
         case .pending(let card, let content, let permission, let sample):
             samples.record(sample)
-            report(card, content: content, permission: permission, in: conversation, app: observation.application, reason: reason)
+            report(
+                card,
+                content: content,
+                permission: permission,
+                in: conversation,
+                app: observation.application,
+                sidebar: sidebar,
+                reason: reason
+            )
+        }
+    }
+
+    private func scheduleSchedulerCheck(after delay: TimeInterval) {
+        guard enabled else { return }
+        schedulerTimer?.invalidate()
+        let timer = Timer(timeInterval: max(0.05, delay), repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.schedulerTimer = nil
+            self.scan(reason: "后台调度复查")
+        }
+        schedulerTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @discardableResult
+    private func executeSchedulerAction(
+        _ action: SchedulerAction,
+        sidebar: SidebarSnapshot?,
+        reason: String
+    ) -> Bool {
+        switch action {
+        case .none:
+            return false
+        case .logOnly(let message):
+            log("[\(reason)] \(message)")
+            return false
+        case .scheduleCheck(let delay):
+            scheduleSchedulerCheck(after: delay)
+            return false
+        case .pressConversation(let sessionID, let message):
+            guard !dryRun else { return false }
+            guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
+                log("[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮调度")
+                scheduler.handlePressFailure()
+                return false
+            }
+            log("[\(reason)] \(message)")
+            let pressResult = AX.press(button)
+            if pressResult != .success {
+                log("[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮调度")
+                scheduler.handlePressFailure()
+                return false
+            }
+            scheduleSchedulerCheck(after: 0.4)
+            return true
         }
     }
 
@@ -527,7 +624,7 @@ final class GeminiMonitor {
     }
 
     private func report(_ card: CardIdentity, content: CardContent, permission: PermissionCard, in conversation: Conversation,
-                        app: AXUIElement, reason: String) {
+                        app: AXUIElement, sidebar: SidebarSnapshot?, reason: String) {
         if let blockReason = gate.considerationBlockReason(card, in: conversation) {
             switch blockReason {
             case .alreadyAttempted, .sameRowRedraw:
@@ -536,6 +633,10 @@ final class GeminiMonitor {
                 issue = .gateCapacityReached
                 onStateChange?()
                 status("未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话", reason: reason)
+            }
+            if scheduler.isAwaitingCard(for: conversation.sessionID) {
+                let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
             }
             return
         }
@@ -558,6 +659,10 @@ final class GeminiMonitor {
         } ?? true
         guard gate.permits(current, in: conversation, previousIsRetired: previousIsRetired) else {
             status("上一条消息的确认状态不明，当前卡片需人工确认", reason: reason)
+            if scheduler.isAwaitingCard(for: conversation.sessionID) {
+                let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+            }
             return
         }
         guard currentWindow(of: app) == window,
@@ -591,6 +696,10 @@ final class GeminiMonitor {
         fields.append("参数：\(permission.parameters.rawValue)")
         fields.append(outcome)
         status(fields.joined(separator: " · "), reason: reason, alwaysLog: true)
+        if scheduler.isAwaitingCard(for: conversation.sessionID) {
+            let returnAction = scheduler.finishTargetAttempt(succeeded: outcome == "已触发允许点击")
+            _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+        }
     }
 
     private func status(_ message: String, reason: String? = nil, alwaysLog: Bool = false) {

@@ -37,7 +37,12 @@ struct SidebarSnapshot {
     let outline: AXUIElement
     let selected: SidebarConversation?
     let backgroundNeedingAttention: [SidebarConversation]
+    let conversations: [SidebarConversation]
     let scannedCount: Int
+
+    func button(for sessionID: String) -> AXUIElement? {
+        conversations.first(where: { $0.sessionID == sessionID })?.button
+    }
 }
 
 struct SidebarMatcher {
@@ -138,7 +143,13 @@ struct SidebarMatcher {
             return nil
         }
         guard maxScannedRows > 0 else {
-            return SidebarSnapshot(outline: outline, selected: nil, backgroundNeedingAttention: [], scannedCount: 0)
+            return SidebarSnapshot(
+                outline: outline,
+                selected: nil,
+                backgroundNeedingAttention: [],
+                conversations: [],
+                scannedCount: 0
+            )
         }
 
         var scannedCount = 0
@@ -146,6 +157,7 @@ struct SidebarMatcher {
         var unpinnedCount = 0
         var selected: SidebarConversation?
         var backgroundNeedingAttention: [SidebarConversation] = []
+        var conversations: [SidebarConversation] = []
 
         for child in children {
             guard AX.role(child) == kAXRowRole else { continue }
@@ -173,6 +185,7 @@ struct SidebarMatcher {
                         canPress: item.canPress,
                         button: button
                     )
+                    conversations.append(conversation)
                     if selected == nil, conversation.isSelected {
                         selected = conversation
                     }
@@ -191,6 +204,7 @@ struct SidebarMatcher {
             outline: outline,
             selected: selected,
             backgroundNeedingAttention: backgroundNeedingAttention,
+            conversations: conversations,
             scannedCount: scannedCount
         )
     }
