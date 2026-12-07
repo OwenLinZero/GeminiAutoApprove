@@ -9,7 +9,7 @@ enum SwitchGateDecision: Equatable {
 }
 
 struct UserIdleGate {
-    static let defaultIdleThreshold: TimeInterval = 3.0
+    static let defaultIdleThreshold: TimeInterval = 30.0
     static let defaultRetryFloor: TimeInterval = 0.5
 
     let idleThreshold: TimeInterval

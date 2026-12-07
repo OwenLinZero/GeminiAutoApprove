@@ -4,8 +4,15 @@ enum SchedulerState: Equatable {
     case idle
     case switchingTo(targetID: String, returnTo: String, startedAt: ContinuousClock.Instant)
     case awaitingCard(targetID: String, returnTo: String, enteredAt: ContinuousClock.Instant)
+    case awaitingRetirement(targetID: String, returnTo: String, enteredAt: ContinuousClock.Instant)
     case returningTo(originID: String, startedAt: ContinuousClock.Instant)
     case cooldown(until: ContinuousClock.Instant)
+}
+
+enum TargetAttemptOutcome: Equatable {
+    case succeeded
+    case failed
+    case needsManualAttention
 }
 
 enum SchedulerAction: Equatable {
@@ -19,8 +26,10 @@ enum SchedulerAction: Equatable {
 struct ConversationScheduler {
     static let defaultSwitchTimeout: Duration = .milliseconds(1_500)
     static let defaultAwaitCardTimeout: Duration = .milliseconds(2_500)
+    static let defaultAwaitRetirementTimeout: Duration = .milliseconds(1_500)
     static let defaultReturnTimeout: Duration = .milliseconds(1_500)
     static let defaultTargetCooldown: Duration = .seconds(10)
+    static let defaultManualBlockedCooldown: Duration = .seconds(60)
     static let defaultGlobalCooldown: Duration = .milliseconds(500)
 
     private(set) var state: SchedulerState = .idle
@@ -28,23 +37,29 @@ struct ConversationScheduler {
 
     let switchTimeout: Duration
     let awaitCardTimeout: Duration
+    let awaitRetirementTimeout: Duration
     let returnTimeout: Duration
     let targetCooldown: Duration
+    let manualBlockedCooldown: Duration
     let globalCooldown: Duration
     private let now: () -> ContinuousClock.Instant
 
     init(
         switchTimeout: Duration = defaultSwitchTimeout,
         awaitCardTimeout: Duration = defaultAwaitCardTimeout,
+        awaitRetirementTimeout: Duration = defaultAwaitRetirementTimeout,
         returnTimeout: Duration = defaultReturnTimeout,
         targetCooldown: Duration = defaultTargetCooldown,
+        manualBlockedCooldown: Duration = defaultManualBlockedCooldown,
         globalCooldown: Duration = defaultGlobalCooldown,
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.switchTimeout = switchTimeout
         self.awaitCardTimeout = awaitCardTimeout
+        self.awaitRetirementTimeout = awaitRetirementTimeout
         self.returnTimeout = returnTimeout
         self.targetCooldown = targetCooldown
+        self.manualBlockedCooldown = manualBlockedCooldown
         self.globalCooldown = globalCooldown
         self.now = now
     }
@@ -56,6 +71,11 @@ struct ConversationScheduler {
 
     func isAwaitingCard(for sessionID: String?) -> Bool {
         guard case .awaitingCard(let targetID, _, _) = state else { return false }
+        return sessionID == targetID
+    }
+
+    func isAwaitingRetirement(for sessionID: String?) -> Bool {
+        guard case .awaitingRetirement(let targetID, _, _) = state else { return false }
         return sessionID == targetID
     }
 
@@ -149,6 +169,26 @@ struct ConversationScheduler {
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
 
+        case .awaitingRetirement(let targetID, let returnTo, let enteredAt):
+            if idleGate.isUserActivelyUsingGemini {
+                state = .idle
+                return .logOnly("检测到用户正在操作，已中止后台退场等待")
+            }
+            if let selectedID, selectedID != targetID, selectedID != returnTo {
+                state = .idle
+                return .logOnly("检测到手动切换至其他会话，已中止本轮后台调度")
+            }
+            let deadline = enteredAt + awaitRetirementTimeout
+            if current >= deadline {
+                targetCooldowns[targetID] = current + targetCooldown
+                return beginReturn(
+                    originID: returnTo,
+                    at: current,
+                    logMessage: "后台卡片退场等待超时，正在切回原会话并进入冷却"
+                )
+            }
+            return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
+
         case .returningTo(let originID, let startedAt):
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
@@ -176,16 +216,42 @@ struct ConversationScheduler {
         }
     }
 
-    mutating func finishTargetAttempt(succeeded: Bool) -> SchedulerAction {
+    mutating func markTargetApprovalTriggered() -> SchedulerAction {
         guard case .awaitingCard(let targetID, let returnTo, _) = state else {
             return .none
         }
         let current = now()
-        targetCooldowns[targetID] = current + targetCooldown
+        state = .awaitingRetirement(targetID: targetID, returnTo: returnTo, enteredAt: current)
+        return .scheduleCheck(after: seconds(of: awaitRetirementTimeout))
+    }
+
+    mutating func finishTargetAttempt(_ outcome: TargetAttemptOutcome) -> SchedulerAction {
+        let targetID: String
+        let returnTo: String
+        switch state {
+        case .awaitingCard(let id, let origin, _),
+             .awaitingRetirement(let id, let origin, _):
+            targetID = id
+            returnTo = origin
+        default:
+            return .none
+        }
+        let current = now()
+        let cooldownDuration = outcome == .needsManualAttention ? manualBlockedCooldown : targetCooldown
+        targetCooldowns[targetID] = current + cooldownDuration
+        let logMessage: String
+        switch outcome {
+        case .succeeded:
+            logMessage = "后台审批已处理，正在切回原会话"
+        case .failed:
+            logMessage = "后台审批未通过或失败，正在切回原会话并进入冷却"
+        case .needsManualAttention:
+            logMessage = "后台会话需人工确认，正在切回原会话并进入 60 秒冷却"
+        }
         return beginReturn(
             originID: returnTo,
             at: current,
-            logMessage: succeeded ? "后台审批已处理，正在切回原会话" : "后台审批未通过或失败，正在切回原会话并进入冷却"
+            logMessage: logMessage
         )
     }
 
@@ -194,10 +260,9 @@ struct ConversationScheduler {
         let current = now()
         let cooldownUntil = current + globalCooldown
         switch state {
-        case .switchingTo(let targetID, _, _):
-            targetCooldowns[targetID] = current + targetCooldown
-            state = .cooldown(until: cooldownUntil)
-        case .awaitingCard(let targetID, _, _):
+        case .switchingTo(let targetID, _, _),
+             .awaitingCard(let targetID, _, _),
+             .awaitingRetirement(let targetID, _, _):
             targetCooldowns[targetID] = current + targetCooldown
             state = .cooldown(until: cooldownUntil)
         case .returningTo:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-07 · 构建 17 · 真机多对话并发三大根因修复
+
+- 兼容侧栏按钮 `AXPress` 返回 `-25205`（`kAXErrorAttributeUnsupported`）：新增 `GeminiMonitor.isAcceptedSidebarPressResult(_:)`，在 `.success` 与 `.attributeUnsupported` 时均保留 `.switchingTo` / `.returningTo` 状态并安排 `0.4s` 复查，以真实侧栏 `selectedID` 变化作为切换成功唯一依据，避免误丢 `returnTo`。
+- 新增后台卡片退场等待态 `.awaitingRetirement`（默认超时 `1.5s`）与人工阻塞长冷却（`60s`）：后台触发允许点击后通过 `markTargetApprovalTriggered()` 等待观测到「卡片结束等待确认」并 `gate.clear` 后再切回原会话；超时未退场仍强制切回并进入 `10s` 冷却；被 `AttemptGate`、状态不明或非瞬态 `.manual` 阻断时通过 `finishTargetAttempt(.needsManualAttention)` 施加 `60s` 长冷却，避免每 10 秒反复抢切。
+- 调整 `UserIdleGate.defaultIdleThreshold` 至 `30.0` 秒：Gemini 在前台且键鼠空闲不足 `30.0s` 时绝不切侧栏，空闲 `>= 30.0s` 或 Gemini 非前台时放行后台调度，用户恢复操作立即中止。
+
 ## 2026-12-07 · 构建 16 · 多会话调度正确性与有界扫描加固
 
 - 原会话缺失时禁止启动后台切换（A-01）：`.idle` 分支在发起切换前强制校验 `selectedID` 存在且不等于目标会话，将 `.switchingTo` 与 `.awaitingCard` 的 `returnTo` 收紧为非空 `String`，清理不可达的无原会话退化分支，杜绝切出后无法切回。

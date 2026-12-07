@@ -451,6 +451,10 @@ final class GeminiMonitor {
         }
     }
 
+    static func isAcceptedSidebarPressResult(_ result: AXError) -> Bool {
+        result == .success || result == .attributeUnsupported
+    }
+
     func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {
         if !canPress {
             return ("允许按钮暂不可用，等待重试", true)
@@ -543,6 +547,10 @@ final class GeminiMonitor {
                 }
                 gate.clear(in: conversation)
                 status(dryRun ? "卡片结束等待确认 · 只读观察" : "卡片结束等待确认", reason: reason)
+                if scheduler.isAwaitingRetirement(for: conversation.sessionID) {
+                    let returnAction = scheduler.finishTargetAttempt(.succeeded)
+                    _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+                }
                 return
             }
             status("当前消息无待确认卡片", reason: reason)
@@ -554,7 +562,7 @@ final class GeminiMonitor {
             } else {
                 scanRetry.reset()
                 if scheduler.isAwaitingCard(for: conversation.sessionID) {
-                    let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                    let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
                     _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
                 }
             }
@@ -615,7 +623,7 @@ final class GeminiMonitor {
             }
             log("[\(reason)] \(message)")
             let pressResult = AX.press(button)
-            if pressResult != .success {
+            if !Self.isAcceptedSidebarPressResult(pressResult) {
                 log("[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮调度")
                 if let retryAfter = scheduler.handlePressFailure(hasBackgroundCandidates: hasBackgroundCandidates) {
                     scheduleSchedulerCheck(after: retryAfter)
@@ -644,7 +652,7 @@ final class GeminiMonitor {
                 status("未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话", reason: reason)
             }
             if scheduler.isAwaitingCard(for: conversation.sessionID) {
-                let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
                 _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
             }
             return
@@ -669,7 +677,7 @@ final class GeminiMonitor {
         guard gate.permits(current, in: conversation, previousIsRetired: previousIsRetired) else {
             status("上一条消息的确认状态不明，当前卡片需人工确认", reason: reason)
             if scheduler.isAwaitingCard(for: conversation.sessionID) {
-                let returnAction = scheduler.finishTargetAttempt(succeeded: false)
+                let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
                 _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
             }
             return
@@ -706,8 +714,13 @@ final class GeminiMonitor {
         fields.append(outcome)
         status(fields.joined(separator: " · "), reason: reason, alwaysLog: true)
         if scheduler.isAwaitingCard(for: conversation.sessionID) {
-            let returnAction = scheduler.finishTargetAttempt(succeeded: outcome == "已触发允许点击")
-            _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+            if outcome == "已触发允许点击" {
+                let awaitAction = scheduler.markTargetApprovalTriggered()
+                _ = executeSchedulerAction(awaitAction, sidebar: sidebar, reason: reason)
+            } else {
+                let returnAction = scheduler.finishTargetAttempt(.failed)
+                _ = executeSchedulerAction(returnAction, sidebar: sidebar, reason: reason)
+            }
         }
     }
 
