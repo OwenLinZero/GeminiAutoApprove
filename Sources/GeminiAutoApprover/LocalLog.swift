@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 
 enum AppLog {
-    private static let timestamp = ISO8601DateFormatter()
     static let directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/GeminiAutoApprover", isDirectory: true)
     static let local = LocalLog(directory: directory)
@@ -10,8 +9,16 @@ enum AppLog {
         DispatchQueue.main.async { log(message) }
     }
 
+    static func formatTimestamp(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
     static func write(_ message: String) {
-        let line = "\(timestamp.string(from: Date())) \(message)"
+        let line = "\(formatTimestamp(Date())) \(message)"
         print(line)
         fflush(stdout)
         local.append(line)
