@@ -2,15 +2,41 @@
 
 ## 项目目标
 
-面向 Apple Silicon（M4）的 macOS 原生 Swift 菜单栏应用。当前需求已调整为：在开启监听且未超时的时段内，自动全量通过 Gemini Desktop 的 Task 对话中出现的所有待确认授权卡片，不再按卡片类型区分拦截；同时保留定时自动暂停、二次读取校验、1.5 秒冷却、单次尝试去重、原消息结束复核以及脱敏日志与样本采集，供用户先在实际使用中体验并规划后续优化方向。传入 `--dry-run` 时保持只读观察模式。
+面向 Apple Silicon 的 macOS 原生 Swift 菜单栏应用。在开启监听且未超时的时段内，自动全量通过 Gemini Desktop 的 Task 对话中出现的所有待确认授权卡片（不再按卡片类型拦截），同时保留定时自动暂停、二次读取校验、1.5 秒冷却、单次尝试去重、原消息结束复核、多对话并发防抢焦自动切回，以及脱敏日志与样式样本采集。传入 `--dry-run` 时严格保持只读观察，不触发任何点击或侧栏切换。
 
-> 下文早期阶段文档与历史基线记录保留作参考；当前本机安装版已替换为 `/Applications/GeminiAutoApprove.app`（`0.1.0` 构建 `13`）。
+## 当前有效基线（`0.1.0` 构建 `16`）
 
-### 多对话并发能力（构建 15 已落地）
+| 维度 | 状态与说明 |
+| --- | --- |
+| 产品版本 | `0.1.0`（`CFBundleVersion = 16`），产物名 `GeminiAutoApprove.app`，Bundle ID `com.owenlinzero.GeminiAutoApprover`。 |
+| 审批策略 | 开启监听后全量自动审批通过二次校验与按钮可用性检查的待确认卡片；`--dry-run` 保持只读观察。 |
+| 多对话并发调度 | `SidebarMatcher` 有界扫描（最多 12 条置顶 + 前 5 条非置顶、硬上限 20 行；`AXOutline` 游标 BFS 限制 256 节点 / 深度 16）+ `UserIdleGate`（非前台直接放行、前台需键鼠空闲 `>= 3.0s`，严禁强拉前台）+ `ConversationScheduler` 5 态防乒乓状态机（原会话 `selectedID == nil` 拒绝切出、`isAwaitingCard(for: nil)` 严格返回 `false`、切回成功/超时及点击失败按剩余候选安排冷却后复查）。 |
+| 稳定性护栏 | `SingleInstanceLock` 进程级单实例互斥锁、5 秒辅助功能权限健康检查与异常告警、瞬时重绘有限次补扫（`0.3s` / `0.6s` / `1.2s`）、脱敏本地日志与 `CardSamples/` 样式采样。 |
+| 单元测试通过 | `swift test` 共 **51 项 XCTest 全部通过（0 failures）**，覆盖状态机生命周期、无原会话拒绝切出、`nil sessionID` 防误判、连续 3 后台任务自动唤醒、有界 `AXOutline` BFS、防重放与稳定性边界。 |
+| 真机端到端实测 | 简体中文 Gemini Desktop UI 的单会话卡片识别、`AXObserver` 回调、单次 `AXPress` 与侧栏基础结构已于早期实机验证；**Build 15/16 的多对话并发自动切回与英文 Gemini Desktop UI 尚待真机端到端实测**（英文 UI 需先采样真实英文 AX 树后再适配）。 |
 
-- **单窗口并发多对话（$O(1)$ 有界扫描 + 防抢焦自动切回）**：左侧栏 `AXOutline` 采用流式有界扫描（最多 12 条置顶 + 紧随其后的前 5 条非置顶，硬上限 20 行）与 `sessionID` 稳定去重；`UserIdleGate`（非前台直接放行、前台需键鼠空闲 `>= 3.0s`，禁止强拉前台）配合 5 态防乒乓状态机 `ConversationScheduler`（切换超时 `1.5s`、等待超时 `2.5s` 必切回，单会话 `10s` 冷却，`--dry-run` 严格禁止切屏）完成多对话并发闭环。
+## 实现约束
 
-## 当前基线（2026-12-06，北京时间）
+- 仅使用原生 Swift、macOS Accessibility API 与 AppKit 或 SwiftUI。禁止 Electron、Python、Node.js、OCR、截屏和坐标点击。
+- 优先用 `AXObserver` 监听与 Task 消息列表及卡片变化相关的通知。实测确认所需通知不可用时，才允许在 Gemini 进程运行且总开关开启的条件下以至少 1 秒的间隔轮询。
+- 正式应用静默状态的目标为 CPU 接近 0%、内存低于 35 MB。禁止注册 LaunchAgent、LaunchDaemon 或 KeepAlive。退出后进程应从系统进程列表消失。
+- 各阶段完成后更新根目录 `CHANGELOG.md`，记录变更、验证和后续步骤。将实测节点、设计决策及限制更新到本文件。
+
+## API 参考
+
+- Apple 文档 [AXIsProcessTrustedWithOptions](https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions)。
+- Apple 文档 [AXUIElementCopyAttributeValue](https://developer.apple.com/documentation/applicationservices/1462085-axuielementcopyattributevalue)。
+- Apple 文档 [NSRunningApplication 的 Bundle ID 查询](https://developer.apple.com/documentation/appkit/nsrunningapplication/runningapplications%28withbundleidentifier%3A%29)。
+- Apple 文档 [AXObserverAddNotification](https://developer.apple.com/documentation/applicationservices/1462089-axobserveraddnotification) 和 [AXObserverGetRunLoopSource](https://developer.apple.com/documentation/applicationservices/1459139-axobservergetrunloopsource)。
+- Apple 文档 [ContinuousClock](https://developer.apple.com/documentation/swift/continuousclock)。
+
+---
+
+## 历史阶段存档
+
+> 以下内容保留 Phase 0 至 Phase 3（2026-12-05 ~ 2026-12-06）的早期探索、实机取证与只读基线记录，仅作历史参考；当前行为以顶部「当前有效基线（`0.1.0` 构建 `16`）」与 [CHANGELOG.md](CHANGELOG.md) 为准。
+
+### 早期基线存档（2026-12-06，北京时间）
 
 | 核对项 | 结果 |
 | --- | --- |
@@ -23,7 +49,7 @@
 - **实机证据**保存在本地 `probe_output/samples/`。`gitea-get-me.txt`、`gitea-repo-read.txt` 和 `tabby-read.txt` 的卡片均只显示 `{}`，缺少可核验的服务来源。`terminal-network.txt` 可读到命令和网络权限提示。离线终端对照未出现卡片。`~/Library/Logs/GeminiAutoApprover/activity.log` 保存运行记录，`CardSamples/` 保存脱敏样式。原始快照和运行日志留在本机。
 - **当前卡点**是服务身份与这一次调用的关联。已取得真实 Issue Write 待确认卡片，创建动作及目标字段可读。最新核对见下文 13:18 的记录。
 
-## 后续开发规划
+### 早期后续开发规划（历史）
 
 产品名为 GeminiAutoApprove。本地构建 11 输出 `.build/GeminiAutoApprove.app`。为继承偏好、菜单栏位置和日志，沿用原 Bundle ID、状态项标识、日志路径和 SwiftPM 可执行目标。安装版基线是构建 9。以下规划优先于后文的历史 Phase 记录。
 
@@ -77,7 +103,7 @@ Gemini 连接器详情列出 28 项，缓存有 `issue_read`，缺少 `issue_wri
 - 阶段 1 待补一张真实的 Gitea 新建 Issue 卡片。在卡片等待期间核对连接器身份、创建动作、仓库、标题及正文等实际参数和同次请求关联。若卡片缺字段，先检查同次调用详情能否提供可信关联。首条规则与拒绝用例待证据齐全后进入阶段 2。若需新发请求，先确认测试仓库和允许的测试内容，因为调用可能直接写入。
 - 本机安装版仍为构建 9。重跑 23 项 XCTest 全部通过。本轮保持只读，未发起外部写入。
 
-## Phase 0 · 无障碍树探测
+### Phase 0 · 无障碍树探测
 
 `Package.swift` 定义无第三方依赖的 `AXProbe` 命令行目标，源文件为 `Tools/AXProbe/main.swift`。运行环境需要 Swift 5.9 或更新版本和 macOS SDK。打开 Gemini Desktop 后，在终端进入仓库根目录并运行以下命令。
 
@@ -96,7 +122,7 @@ swift run AXProbe
 - `<no value>` 和 `<unsupported>` 表示属性无值或不受支持。遇到其他读错或子节点环路，报告保留可读数据、标记异常并以状态码 2 退出。没有窗口或未能写出报告时以状态码 1 退出并保留已有文件。正常抓取以状态码 0 退出。
 - AX 读取为逐节点快照。窗口内容在遍历期间变化、客户端未暴露部分控件或待确认卡片尚未出现时，报告会受影响。Phase 0 无事件监听，窗口树本身无法证实通知是否触发。
 
-## Phase 1 · 匹配与事件验证
+### Phase 1 · 匹配与事件验证
 
 ### 实机样本
 
@@ -138,7 +164,7 @@ AXWindow (11)
 - Phase 2 在开关开启时先读取一次当前对话，以覆盖已经挂起的卡片，随后以 `AXLayoutChanged` 驱动消息列表重查，辅以 `AXRowCountChanged` 等事件。合并密集回调，并在活动对话结构变化时重新定位列表。回调只触发重查，许可仍按当前卡片状态判定。
 - Phase 1 证实回调可在切回对话时发现既有卡片。Phase 2 的用户实机截图随后记录了新卡片出现的 `AXLayoutChanged` 回调和只读命中。只有相关事件经实测不可用时，才在 Gemini 正在运行且总开关开启时按至少 1 秒的间隔受控轮询。
 
-## Phase 2 · 菜单栏 MVP
+### Phase 2 · 菜单栏 MVP
 
 ### 运行与日志
 
@@ -189,7 +215,7 @@ AXWindow (11)
 | Task 卡片发现、单次 `AXPress`、重复回调防护、Gemini 冷启动重绑 | 同一会话无中间清空的连续卡片、慢 AX 调用期间的暂停响应 |
 | 固定只读 `Get Me` 规则、只读观察、SwiftPM 本地应用包 | 卡片规则配置、会话隔离、安装版日志入口、正式图标 |
 
-## Phase 3 · 完善控制与验收
+### Phase 3 · 完善控制与验收
 
 ### 定时关闭
 
@@ -279,18 +305,3 @@ Tabby 远程执行与 SFTP 写入、Hostinger 和 Obsidian 的变更、Workspace
 2. **慢 AX 调用可能延迟暂停。** 扫描及点击前复核在主线程同步执行。Gemini 无响应时，菜单、快捷键和将来的停用计时器可能排在 AX 调用之后。下一阶段要使暂停请求可立即处理，并在实际动作前独立校验本次开启会话仍有效。
 3. **工具白名单的身份边界需要补证据。** 当前样本通过工作区按钮的显示名、卡片标题、正文和参数约束行为。显示名可能重复，卡片文案也不足以独立证明来源。扩展规则前需确认可用的连接器和工具身份字段。
 4. **安装版缺少日志入口。** 当前日志写到标准输出，Finder 启动的用户很难核对实际动作。应用需要可从菜单打开的本地记录，保留最少的判定和动作信息。
-
-## 实现约束
-
-- 仅使用原生 Swift、macOS Accessibility API 与 AppKit 或 SwiftUI。禁止 Electron、Python、Node.js、OCR、截屏和坐标点击。
-- 优先用 `AXObserver` 监听与 Task 消息列表及卡片变化相关的通知。实测确认所需通知不可用时，才允许在 Gemini 进程运行且总开关开启的条件下以至少 1 秒的间隔轮询。
-- 正式应用静默状态的目标为 CPU 接近 0%、内存低于 35 MB。禁止注册 LaunchAgent、LaunchDaemon 或 KeepAlive。退出后进程应从系统进程列表消失。
-- 各阶段完成后更新根目录 `CHANGELOG.md`，记录变更、验证和后续步骤。将实测节点、设计决策及限制更新到本文件。
-
-## API 参考
-
-- Apple 文档 [AXIsProcessTrustedWithOptions](https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions)。
-- Apple 文档 [AXUIElementCopyAttributeValue](https://developer.apple.com/documentation/applicationservices/1462085-axuielementcopyattributevalue)。
-- Apple 文档 [NSRunningApplication 的 Bundle ID 查询](https://developer.apple.com/documentation/appkit/nsrunningapplication/runningapplications%28withbundleidentifier%3A%29)。
-- Apple 文档 [AXObserverAddNotification](https://developer.apple.com/documentation/applicationservices/1462089-axobserveraddnotification) 和 [AXObserverGetRunLoopSource](https://developer.apple.com/documentation/applicationservices/1459139-axobservergetrunloopsource)。
-- Apple 文档 [ContinuousClock](https://developer.apple.com/documentation/swift/continuousclock)。
