@@ -83,4 +83,12 @@ final class StabilityTests: XCTestCase {
         XCTAssertEqual(dryRunReady.outcome, "允许按钮可用 · 只读观察")
         XCTAssertNil(dryRunMonitor.issue)
     }
+
+    func testAcceptedSidebarPressResultAcceptsSuccessAndAttributeUnsupported() {
+        XCTAssertTrue(GeminiMonitor.isAcceptedSidebarPressResult(.success))
+        XCTAssertTrue(GeminiMonitor.isAcceptedSidebarPressResult(.attributeUnsupported))
+        XCTAssertEqual(AXError.attributeUnsupported.rawValue, -25205)
+        XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.cannotComplete))
+        XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.invalidUIElement))
+    }
 }
