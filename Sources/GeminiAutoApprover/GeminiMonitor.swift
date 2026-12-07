@@ -268,8 +268,7 @@ final class GeminiMonitor {
                 enabled: self.enabled,
                 dryRun: self.dryRun,
                 isFrontmost: self.idleGate.isFrontmost,
-                schedulerState: self.scheduler.state,
-                hasPendingSchedulerTimer: self.schedulerTimer != nil
+                schedulerState: self.scheduler.state
             ) {
                 self.scan(reason: "后台定时巡检")
             }
@@ -472,10 +471,9 @@ final class GeminiMonitor {
         enabled: Bool,
         dryRun: Bool,
         isFrontmost: Bool,
-        schedulerState: SchedulerState,
-        hasPendingSchedulerTimer: Bool
+        schedulerState: SchedulerState
     ) -> Bool {
-        enabled && !dryRun && !isFrontmost && schedulerState == .idle && !hasPendingSchedulerTimer
+        enabled && !dryRun && !isFrontmost && schedulerState == .idle
     }
 
     func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-07 · 构建 19 · 假红旗指数退避、解除后台巡检屏蔽与本地时间日志
+
+- 假红旗与需人工确认会话改为三档指数退避（`15s → 120s → 600s` 封顶）：`ConversationScheduler` 新增 `defaultEmptyCardBackoffSchedule` 与 `emptyCardStreak`（含 `emptyCardStreakCount(for:)` 只读查询），仅在 `.idle` 时清理已消失的红旗记录（严禁在 `.switchingTo` / `.awaitingCard` / `.awaitingRetirement` 选中期间误清），`.succeeded` 时立即清零；普通 `.failed` 仍保持 `10s` `targetCooldown`。
+- 解除 5 秒「后台定时巡检」被冷却定时器屏蔽：`GeminiMonitor.shouldRunBackgroundPoll` 移除 `hasPendingSchedulerTimer` 限制，只要在后台且调度器 `.idle`，每 5 秒持续巡检最新侧栏快照，确保新任务 5 秒内可唤醒。
+- 日志时间戳改为本机当地时间：`AppLog` 新增 `formatTimestamp(_:timeZone:)`，使用 `yyyy-MM-dd HH:mm:ss` 本机时区格式，告别 UTC `Z` 差 8 小时。
+
 ## 2026-12-07 · 构建 18 · 后台遮挡自动唤醒与假红旗 60 秒长冷却
 
 - 解决 Gemini 在后台/被其他窗口遮挡时不自动审批：在 `UserIdleGate` 暴露只读属性 `isFrontmost`；`GeminiMonitor.subscribeToWorkspace()` 新增监听 `NSWorkspace.didDeactivateApplicationNotification`，Gemini 切到后台时若已开启且非 `--dry-run` 立即安排 `0.3s` 后台调度唤醒；复用现有 5 秒 `healthTimer`，通过 `shouldRunBackgroundPoll(...)` 判断在后台空闲且无待执行调度定时器时触发 `scan(reason: "后台定时巡检")`。

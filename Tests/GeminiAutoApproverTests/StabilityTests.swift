@@ -92,14 +92,13 @@ final class StabilityTests: XCTestCase {
         XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.invalidUIElement))
     }
 
-    func testShouldRunBackgroundPollRequiresEnabledLiveBackgroundIdleWithoutPendingTimer() {
+    func testShouldRunBackgroundPollRequiresEnabledLiveBackgroundIdle() {
         XCTAssertTrue(
             GeminiMonitor.shouldRunBackgroundPoll(
                 enabled: true,
                 dryRun: false,
                 isFrontmost: false,
-                schedulerState: .idle,
-                hasPendingSchedulerTimer: false
+                schedulerState: .idle
             )
         )
         XCTAssertFalse(
@@ -107,8 +106,7 @@ final class StabilityTests: XCTestCase {
                 enabled: false,
                 dryRun: false,
                 isFrontmost: false,
-                schedulerState: .idle,
-                hasPendingSchedulerTimer: false
+                schedulerState: .idle
             )
         )
         XCTAssertFalse(
@@ -116,8 +114,7 @@ final class StabilityTests: XCTestCase {
                 enabled: true,
                 dryRun: true,
                 isFrontmost: false,
-                schedulerState: .idle,
-                hasPendingSchedulerTimer: false
+                schedulerState: .idle
             )
         )
         XCTAssertFalse(
@@ -125,8 +122,7 @@ final class StabilityTests: XCTestCase {
                 enabled: true,
                 dryRun: false,
                 isFrontmost: true,
-                schedulerState: .idle,
-                hasPendingSchedulerTimer: false
+                schedulerState: .idle
             )
         )
         XCTAssertFalse(
@@ -134,18 +130,16 @@ final class StabilityTests: XCTestCase {
                 enabled: true,
                 dryRun: false,
                 isFrontmost: false,
-                schedulerState: .cooldown(until: ContinuousClock.now),
-                hasPendingSchedulerTimer: false
+                schedulerState: .cooldown(until: ContinuousClock.now)
             )
         )
-        XCTAssertFalse(
-            GeminiMonitor.shouldRunBackgroundPoll(
-                enabled: true,
-                dryRun: false,
-                isFrontmost: false,
-                schedulerState: .idle,
-                hasPendingSchedulerTimer: true
-            )
-        )
+    }
+
+    func testAppLogFormatTimestampUsesLocalTimeWithoutUTCZ() {
+        let date = Date(timeIntervalSince1970: 1_765_065_645) // 2025-12-07 00:00:45 UTC
+        let gmtPlus8 = TimeZone(secondsFromGMT: 8 * 3600)!
+        let formatted = AppLog.formatTimestamp(date, timeZone: gmtPlus8)
+        XCTAssertEqual(formatted, "2025-12-07 08:00:45")
+        XCTAssertFalse(formatted.contains("Z"))
     }
 }

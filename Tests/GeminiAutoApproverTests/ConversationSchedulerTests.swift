@@ -106,7 +106,7 @@ final class ConversationSchedulerTests: XCTestCase {
             idleGate: gate
         )
 
-        // Advance past 2.5s awaitCardTimeout -> must force return to originID + 60s manualBlockedCooldown
+        // Advance past 2.5s awaitCardTimeout -> 1st empty-card timeout applies 15s backoff
         now += .milliseconds(2_600)
         let timeoutAction = scheduler.tick(
             selectedID: targetID,
@@ -117,12 +117,13 @@ final class ConversationSchedulerTests: XCTestCase {
         )
         XCTAssertEqual(
             timeoutAction,
-            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 60 秒冷却")
+            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 15 秒冷却")
         )
         XCTAssertEqual(scheduler.state, .returningTo(originID: originID, startedAt: now))
+        XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), 1)
         XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
 
-        // Return lands and global cooldown expires, but targetID is still within 60s cooldown at 30s
+        // Return lands and global cooldown expires, but targetID is still within 15s cooldown at 10s
         now += .milliseconds(200)
         _ = scheduler.tick(
             selectedID: originID,
@@ -131,7 +132,7 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        now += .seconds(30)
+        now += .seconds(10)
         let blockedByCooldown = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -140,14 +141,14 @@ final class ConversationSchedulerTests: XCTestCase {
             idleGate: gate
         )
         if case .scheduleCheck(let remaining) = blockedByCooldown {
-            XCTAssertEqual(remaining, 29.8, accuracy: 0.3)
+            XCTAssertEqual(remaining, 4.8, accuracy: 0.3)
             XCTAssertEqual(scheduler.state, .idle)
         } else {
-            XCTFail("Expected targetID to stay blocked during 60s cooldown at 30s, got \(blockedByCooldown)")
+            XCTFail("Expected targetID to stay blocked during 15s backoff at 10s, got \(blockedByCooldown)")
         }
 
-        // After 61s cooldown expires, targetID can be retried; if attempt fails, must return and apply 10s cooldown
-        now += .seconds(31)
+        // After 16s cooldown expires, targetID can be retried; if attempt fails, must return and apply 10s cooldown
+        now += .seconds(6)
         let retrySwitch = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -617,11 +618,120 @@ final class ConversationSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
     }
 
-    func testNeedsManualAttentionAppliesSixtySecondCooldown() {
+    func testNeedsManualAttentionAppliesExponentialBackoff() {
         var now = ContinuousClock.now
         let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 0 })
         var scheduler = ConversationScheduler(now: { now })
 
+        let expectedCooldowns: [Int] = [15, 120, 600]
+        for (index, expectedSeconds) in expectedCooldowns.enumerated() {
+            _ = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: [targetID],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            now += .milliseconds(100)
+            _ = scheduler.tick(
+                selectedID: targetID,
+                backgroundCandidateIDs: [],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+
+            let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
+            XCTAssertEqual(
+                returnAction,
+                .pressConversation(sessionID: originID, logMessage: "后台会话需人工确认，正在切回原会话并进入 \(expectedSeconds) 秒冷却")
+            )
+            XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), index + 1)
+
+            now += .milliseconds(100)
+            _ = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: [targetID],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            now += .seconds(expectedSeconds - 1)
+            let stillBlocked = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: [targetID],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            if case .scheduleCheck = stillBlocked {
+                XCTAssertEqual(scheduler.state, .idle)
+            } else {
+                XCTFail("Expected targetID to remain blocked before \(expectedSeconds)s, got \(stillBlocked)")
+            }
+
+            now += .seconds(2)
+        }
+    }
+
+    func testConsecutiveFalseFlagsEscalate15s120s600sAndResetOnSuccessOrIdleClear() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 0 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        // 4 consecutive empty-card timeouts -> 15s, 120s, 600s, 600s
+        let expectedCooldowns: [Int] = [15, 120, 600, 600]
+        for (index, expectedSeconds) in expectedCooldowns.enumerated() {
+            let switchAction = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: [targetID],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            XCTAssertEqual(switchAction, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
+
+            // While switchingTo / awaitingCard, targetID is selected and absent from backgroundCandidateIDs:
+            // streak must NOT be cleared prematurely.
+            now += .milliseconds(100)
+            _ = scheduler.tick(
+                selectedID: targetID,
+                backgroundCandidateIDs: [],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), index)
+
+            now += .milliseconds(2_600)
+            let timeoutAction = scheduler.tick(
+                selectedID: targetID,
+                backgroundCandidateIDs: [],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            XCTAssertEqual(
+                timeoutAction,
+                .pressConversation(
+                    sessionID: originID,
+                    logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 \(expectedSeconds) 秒冷却"
+                )
+            )
+            XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), index + 1)
+
+            now += .milliseconds(100)
+            _ = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: [targetID],
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            now += .seconds(expectedSeconds + 1)
+        }
+
+        // 1) Clearing on .succeeded resets streak to 0
         _ = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -637,15 +747,20 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-
-        let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
-        XCTAssertEqual(
-            returnAction,
-            .pressConversation(sessionID: originID, logMessage: "后台会话需人工确认，正在切回原会话并进入 60 秒冷却")
-        )
-        XCTAssertTrue(scheduler.isTargetCoolingDown(targetID))
+        _ = scheduler.finishTargetAttempt(.succeeded)
+        XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), 0)
 
         now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .seconds(11)
+
+        // 2) Build up streak again, then clear when red flag disappears in .idle
         _ = scheduler.tick(
             selectedID: originID,
             backgroundCandidateIDs: [targetID],
@@ -653,33 +768,46 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-
-        // At 30s, targetID must still be blocked by 60s manual-attention cooldown
-        now += .seconds(30)
-        let blockedAt30s = scheduler.tick(
-            selectedID: originID,
-            backgroundCandidateIDs: [targetID],
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
             hasActiveCardInCurrentSession: false,
             dryRun: false,
             idleGate: gate
         )
-        if case .scheduleCheck(let remaining) = blockedAt30s {
-            XCTAssertEqual(remaining, 29.9, accuracy: 0.2)
-            XCTAssertEqual(scheduler.state, .idle)
-        } else {
-            XCTFail("Expected targetID to stay blocked at 30s, got \(blockedAt30s)")
-        }
-
-        // After 61s total, targetID can be retried
-        now += .seconds(31)
-        let retryAfter61s = scheduler.tick(
-            selectedID: originID,
-            backgroundCandidateIDs: [targetID],
+        now += .milliseconds(2_600)
+        let firstRestartTimeout = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
             hasActiveCardInCurrentSession: false,
             dryRun: false,
             idleGate: gate
         )
-        XCTAssertEqual(retryAfter61s, .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话"))
+        XCTAssertEqual(
+            firstRestartTimeout,
+            .pressConversation(sessionID: originID, logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 15 秒冷却")
+        )
+        XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), 1)
+
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .seconds(16)
+        // Now in .idle and targetID is gone from backgroundCandidateIDs -> streak must clear
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(scheduler.emptyCardStreakCount(for: targetID), 0)
     }
 
     func testDefaultUserIdleGateThresholdIsThirtySeconds() {

@@ -30,10 +30,12 @@ struct ConversationScheduler {
     static let defaultReturnTimeout: Duration = .milliseconds(1_500)
     static let defaultTargetCooldown: Duration = .seconds(10)
     static let defaultManualBlockedCooldown: Duration = .seconds(60)
+    static let defaultEmptyCardBackoffSchedule: [Duration] = [.seconds(15), .seconds(120), .seconds(600)]
     static let defaultGlobalCooldown: Duration = .milliseconds(500)
 
     private(set) var state: SchedulerState = .idle
     private var targetCooldowns: [String: ContinuousClock.Instant] = [:]
+    private var emptyCardStreak: [String: Int] = [:]
 
     let switchTimeout: Duration
     let awaitCardTimeout: Duration
@@ -41,6 +43,7 @@ struct ConversationScheduler {
     let returnTimeout: Duration
     let targetCooldown: Duration
     let manualBlockedCooldown: Duration
+    let emptyCardBackoffSchedule: [Duration]
     let globalCooldown: Duration
     private let now: () -> ContinuousClock.Instant
 
@@ -51,6 +54,7 @@ struct ConversationScheduler {
         returnTimeout: Duration = defaultReturnTimeout,
         targetCooldown: Duration = defaultTargetCooldown,
         manualBlockedCooldown: Duration = defaultManualBlockedCooldown,
+        emptyCardBackoffSchedule: [Duration] = defaultEmptyCardBackoffSchedule,
         globalCooldown: Duration = defaultGlobalCooldown,
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
@@ -60,6 +64,7 @@ struct ConversationScheduler {
         self.returnTimeout = returnTimeout
         self.targetCooldown = targetCooldown
         self.manualBlockedCooldown = manualBlockedCooldown
+        self.emptyCardBackoffSchedule = emptyCardBackoffSchedule
         self.globalCooldown = globalCooldown
         self.now = now
     }
@@ -67,6 +72,11 @@ struct ConversationScheduler {
     mutating func reset() {
         state = .idle
         targetCooldowns.removeAll()
+        emptyCardStreak.removeAll()
+    }
+
+    func emptyCardStreakCount(for targetID: String) -> Int {
+        emptyCardStreak[targetID] ?? 0
     }
 
     func isAwaitingCard(for sessionID: String?) -> Bool {
@@ -109,6 +119,10 @@ struct ConversationScheduler {
 
         switch state {
         case .idle:
+            let activeCandidates = Set(backgroundCandidateIDs)
+            emptyCardStreak = emptyCardStreak.filter { key, _ in
+                activeCandidates.contains(key) || key == selectedID
+            }
             guard !hasActiveCardInCurrentSession else { return .none }
             guard let targetID = backgroundCandidateIDs.first(where: { !isCoolingDown($0, at: current) }) else {
                 if let nextReady = earliestCooldownExpiry(for: backgroundCandidateIDs, at: current) {
@@ -160,11 +174,11 @@ struct ConversationScheduler {
             }
             let deadline = enteredAt + awaitCardTimeout
             if current >= deadline {
-                targetCooldowns[targetID] = current + manualBlockedCooldown
+                let cooldownSeconds = recordEmptyCardBackoff(for: targetID, at: current)
                 return beginReturn(
                     originID: returnTo,
                     at: current,
-                    logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 60 秒冷却"
+                    logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 \(cooldownSeconds) 秒冷却"
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -237,16 +251,18 @@ struct ConversationScheduler {
             return .none
         }
         let current = now()
-        let cooldownDuration = outcome == .needsManualAttention ? manualBlockedCooldown : targetCooldown
-        targetCooldowns[targetID] = current + cooldownDuration
         let logMessage: String
         switch outcome {
         case .succeeded:
+            emptyCardStreak.removeValue(forKey: targetID)
+            targetCooldowns[targetID] = current + targetCooldown
             logMessage = "后台审批已处理，正在切回原会话"
         case .failed:
+            targetCooldowns[targetID] = current + targetCooldown
             logMessage = "后台审批未通过或失败，正在切回原会话并进入冷却"
         case .needsManualAttention:
-            logMessage = "后台会话需人工确认，正在切回原会话并进入 60 秒冷却"
+            let cooldownSeconds = recordEmptyCardBackoff(for: targetID, at: current)
+            logMessage = "后台会话需人工确认，正在切回原会话并进入 \(cooldownSeconds) 秒冷却"
         }
         return beginReturn(
             originID: returnTo,
@@ -293,6 +309,16 @@ struct ConversationScheduler {
             return .logAndScheduleCheck(logMessage, after: remainingSeconds(from: current, to: cooldownUntil))
         }
         return .logOnly(logMessage)
+    }
+
+    private mutating func recordEmptyCardBackoff(for targetID: String, at current: ContinuousClock.Instant) -> Int {
+        let nextStreak = (emptyCardStreak[targetID] ?? 0) + 1
+        emptyCardStreak[targetID] = nextStreak
+        let schedule = emptyCardBackoffSchedule.isEmpty ? [manualBlockedCooldown] : emptyCardBackoffSchedule
+        let index = min(nextStreak - 1, schedule.count - 1)
+        let duration = schedule[index]
+        targetCooldowns[targetID] = current + duration
+        return Int(seconds(of: duration).rounded())
     }
 
     private mutating func pruneCooldowns(at current: ContinuousClock.Instant) {
