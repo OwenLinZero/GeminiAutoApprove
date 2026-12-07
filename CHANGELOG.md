@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-07 · 构建 15 · 多对话并发防抢焦自动切回闭环
+
+- 新增防抢焦门控 `UserIdleGate`：Gemini 非前台时允许后台调度（不主动激活窗口）；Gemini 在前台时仅在键鼠空闲 `>= 3.0` 秒后才放行切换，避免打断当前输入或点击。
+- 新增 5 态防乒乓调度状态机 `ConversationScheduler`（`idle` → `switchingTo` → `awaitingCard` → `returningTo` → `cooldown`）：为每个目标会话维护 10 秒独立冷却，切换超时（`1.5s`）、等待超时（`2.5s`）或审批失败均强制切回原会话；检测到用户操作或手动切到其他会话立即中止。
+- 在 `GeminiMonitor` 接入后台多对话自动审批闭环（复用现有 `CardMatcher` + `AttemptGate` 二次校验与单次 `AXPress`，无需额外菜单开关），`--dry-run` 严格保持只读不切换，调度日志完全脱敏不记录标题、正文或原始会话 ID。
+- 补充 `ConversationSchedulerTests`，覆盖 5 态闭环、超时/失败切回与 10 秒防乒乓冷却、前台键鼠防抢焦、`--dry-run` 隔离及暂停/到期/权限撤销重置。
+
 ## 2026-12-07 · 构建 14 · 无人值守稳定性闭环
 
 - 新增进程级单实例互斥锁 `SingleInstanceLock`（基于 `flock`），防止应用包与终端实例同时运行导致重复审批。
