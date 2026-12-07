@@ -32,6 +32,8 @@ struct UserIdleGate {
         self.idleSeconds = idleSeconds
     }
 
+    var isFrontmost: Bool { isGeminiFrontmost() }
+
     var isUserActivelyUsingGemini: Bool {
         guard isGeminiFrontmost() else { return false }
         let idle = idleSeconds()

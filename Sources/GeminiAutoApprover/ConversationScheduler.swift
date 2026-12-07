@@ -160,11 +160,11 @@ struct ConversationScheduler {
             }
             let deadline = enteredAt + awaitCardTimeout
             if current >= deadline {
-                targetCooldowns[targetID] = current + targetCooldown
+                targetCooldowns[targetID] = current + manualBlockedCooldown
                 return beginReturn(
                     originID: returnTo,
                     at: current,
-                    logMessage: "后台会话等待超时，正在切回原会话并进入冷却"
+                    logMessage: "后台会话等待超时（无待审批卡片），正在切回原会话并进入 60 秒冷却"
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))

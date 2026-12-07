@@ -263,7 +263,16 @@ final class GeminiMonitor {
     private func startHealthTimer() {
         healthTimer?.invalidate()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            _ = self?.checkAccessibilityHealth()
+            guard let self, self.checkAccessibilityHealth() else { return }
+            if Self.shouldRunBackgroundPoll(
+                enabled: self.enabled,
+                dryRun: self.dryRun,
+                isFrontmost: self.idleGate.isFrontmost,
+                schedulerState: self.scheduler.state,
+                hasPendingSchedulerTimer: self.schedulerTimer != nil
+            ) {
+                self.scan(reason: "后台定时巡检")
+            }
         }
         healthTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -304,7 +313,8 @@ final class GeminiMonitor {
     private func subscribeToWorkspace() {
         let names = [NSWorkspace.didLaunchApplicationNotification,
                      NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification]
+                     NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didDeactivateApplicationNotification]
         workspaceTokens = names.map { name in
             workspace.notificationCenter.addObserver(forName: name, object: workspace, queue: .main) { [weak self] note in
                 guard let self, self.enabled,
@@ -313,6 +323,9 @@ final class GeminiMonitor {
                 if name == NSWorkspace.didTerminateApplicationNotification,
                    app.processIdentifier == self.observation?.pid {
                     self.detach()
+                }
+                if name == NSWorkspace.didDeactivateApplicationNotification, !self.dryRun {
+                    self.scheduleSchedulerCheck(after: 0.3)
                 }
                 self.reconcile(reason: "Gemini 生命周期")
             }
@@ -453,6 +466,16 @@ final class GeminiMonitor {
 
     static func isAcceptedSidebarPressResult(_ result: AXError) -> Bool {
         result == .success || result == .attributeUnsupported
+    }
+
+    static func shouldRunBackgroundPoll(
+        enabled: Bool,
+        dryRun: Bool,
+        isFrontmost: Bool,
+        schedulerState: SchedulerState,
+        hasPendingSchedulerTimer: Bool
+    ) -> Bool {
+        enabled && !dryRun && !isFrontmost && schedulerState == .idle && !hasPendingSchedulerTimer
     }
 
     func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {
