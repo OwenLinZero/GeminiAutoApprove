@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-07 · 构建 16 · 多会话调度正确性与有界扫描加固
+
+- 原会话缺失时禁止启动后台切换（A-01）：`.idle` 分支在发起切换前强制校验 `selectedID` 存在且不等于目标会话，将 `.switchingTo` 与 `.awaitingCard` 的 `returnTo` 收紧为非空 `String`，清理不可达的无原会话退化分支，杜绝切出后无法切回。
+- 收紧 `isAwaitingCard(for:)` 匹配条件（A-02）：`sessionID == nil` 严格返回 `false`，避免身份暂不可读时误判结束调度，统一交由既有 `2.5s` 超时安全切回。
+- 补齐切回完成/超时与侧栏点击失败后的可靠后续唤醒（A-03）：新增 `SchedulerAction.logAndScheduleCheck`，在 `.returningTo` 成功/超时及 `handlePressFailure()` 转入冷却时，若仍有后台待审批候选则自动安排冷却后单次延迟复查，无候选则不设空转定时器。
+- 重构 `SidebarMatcher.findSidebarOutline` 为索引游标 BFS 并增加硬预算上限（B-02）：以 `head` 游标替代 `Array.removeFirst()`，默认限制最多访问 `256` 个节点、最大深度 `16`，超限立即安全终止并返回已有兜底结果；抽出可离线单测的纯有界 BFS 辅助方法并补齐全部回归单元测试。
+
 ## 2026-12-07 · 构建 15 · 多对话并发防抢焦自动切回闭环
 
 - 新增防抢焦门控 `UserIdleGate`：Gemini 非前台时允许后台调度（不主动激活窗口）；Gemini 在前台时仅在键鼠空闲 `>= 3.0` 秒后才放行切换，避免打断当前输入或点击。
