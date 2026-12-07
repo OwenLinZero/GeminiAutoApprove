@@ -4,6 +4,33 @@ import Foundation
 struct Conversation: Hashable {
     let window: AXUIElement
     let title: String?
+    let sessionID: String?
+
+    init(window: AXUIElement, title: String?, sessionID: String? = nil) {
+        self.window = window
+        self.title = title
+        self.sessionID = sessionID?.isEmpty == true ? nil : sessionID
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.window == rhs.window else { return false }
+        if let leftID = lhs.sessionID, let rightID = rhs.sessionID {
+            return leftID == rightID
+        }
+        guard lhs.sessionID == nil && rhs.sessionID == nil else { return false }
+        return lhs.title == rhs.title
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(window)
+        if let sessionID {
+            hasher.combine(true)
+            hasher.combine(sessionID)
+        } else {
+            hasher.combine(false)
+            hasher.combine(title)
+        }
+    }
 }
 
 struct AttemptGate {

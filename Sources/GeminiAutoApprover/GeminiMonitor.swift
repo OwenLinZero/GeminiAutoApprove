@@ -37,9 +37,14 @@ private final class Observation {
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(result), .commonModes)
     }
 
-    func rebind(window: AXUIElement?, transcript: Transcript?) {
+    func rebind(window: AXUIElement?, transcript: Transcript?, sidebarOutline: AXUIElement? = nil) {
         let layout = [kAXCreatedNotification, kAXLayoutChangedNotification]
         let messageChanges = [kAXLayoutChangedNotification, kAXRowCountChangedNotification]
+        let sidebarChanges = [
+            kAXLayoutChangedNotification,
+            kAXRowCountChangedNotification,
+            kAXSelectedRowsChangedNotification,
+        ]
         var next = Set((layout + [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification])
             .map { Subscription(element: application, notification: $0) })
         if let window {
@@ -49,6 +54,9 @@ private final class Observation {
             for element in [transcript.scrollArea, transcript.list] {
                 next.formUnion(messageChanges.map { Subscription(element: element, notification: $0) })
             }
+        }
+        if let sidebarOutline {
+            next.formUnion(sidebarChanges.map { Subscription(element: sidebarOutline, notification: $0) })
         }
         guard next != requested else { return }
         for entry in registered.subtracting(next) {
@@ -150,6 +158,7 @@ final class GeminiMonitor {
     private var expirationTask: Task<Void, Never>?
     private var healthTimer: Timer?
     private let matcher = CardMatcher()
+    private let sidebarMatcher = SidebarMatcher()
     private let samples: CardSampleStore
     private let workspace = NSWorkspace.shared
     private var workspaceTokens: [NSObjectProtocol] = []
@@ -163,6 +172,7 @@ final class GeminiMonitor {
     private var gate = AttemptGate()
     private var scanRetry = RetryBudget()
     private var lastStatus: String?
+    private var lastBackgroundAttentionCount = 0
 
     init(
         duration: MonitoringDuration = .defaultChoice,
@@ -276,6 +286,7 @@ final class GeminiMonitor {
         workspaceTokens.removeAll()
         detach()
         lastStatus = nil
+        lastBackgroundAttentionCount = 0
         if wasEnabled { onStateChange?() }
     }
 
@@ -305,6 +316,7 @@ final class GeminiMonitor {
         pendingScan = nil
         pendingEvents.removeAll()
         scanRetry.reset()
+        lastBackgroundAttentionCount = 0
         if let observation { log("已释放 Gemini PID \(observation.pid) 的 AXObserver") }
         observation = nil
     }
@@ -448,19 +460,31 @@ final class GeminiMonitor {
         }
         let window = currentWindow(of: observation.application)
         let transcript = window.flatMap { matcher.transcript(in: $0) }
-        observation.rebind(window: window, transcript: transcript)
+        let sidebar = window.flatMap { sidebarMatcher.snapshot(in: $0) }
+        observation.rebind(window: window, transcript: transcript, sidebarOutline: sidebar?.outline)
         scheduleRegistrationRetry(for: observation)
         guard observation.hasSubscriptions else {
             let message = observation.needsRegistrationRetry ? "等待 Gemini 辅助功能通知就绪" : "Gemini 当前没有可用的辅助功能通知"
             status(message, reason: reason)
             return
         }
+        let attentionCount = sidebar?.backgroundNeedingAttention.count ?? 0
+        if attentionCount != lastBackgroundAttentionCount {
+            lastBackgroundAttentionCount = attentionCount
+            if attentionCount > 0 {
+                log("[\(reason)] 检测到后台待审批会话（数量：\(attentionCount)，仅观察，暂未切换）")
+            }
+        }
         guard let window, let transcript else {
             status("未定位到唯一 Gemini 活动消息列表", reason: reason)
             scheduleTransientRetry("消息列表补扫")
             return
         }
-        let conversation = Conversation(window: window, title: AX.text(window, kAXTitleAttribute))
+        let conversation = Conversation(
+            window: window,
+            title: AX.text(window, kAXTitleAttribute),
+            sessionID: sidebar?.selected?.sessionID
+        )
         let result = matcher.scan(transcript)
         guard enabled, !expireIfNeeded() else { return }
         switch result {
