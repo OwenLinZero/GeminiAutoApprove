@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-07 · 构建 19 · 假红旗指数退避、解除后台巡检屏蔽与本地时间日志
+## 2026-12-07 · 0.1.2（构建 19）· 假红旗指数退避、解除后台巡检屏蔽与本地时间日志
 
 - 假红旗与需人工确认会话改为三档指数退避（`15s → 120s → 600s` 封顶）：`ConversationScheduler` 新增 `defaultEmptyCardBackoffSchedule` 与 `emptyCardStreak`（含 `emptyCardStreakCount(for:)` 只读查询），仅在 `.idle` 时清理已消失的红旗记录（严禁在 `.switchingTo` / `.awaitingCard` / `.awaitingRetirement` 选中期间误清），`.succeeded` 时立即清零；普通 `.failed` 仍保持 `10s` `targetCooldown`。
 - 解除 5 秒「后台定时巡检」被冷却定时器屏蔽：`GeminiMonitor.shouldRunBackgroundPoll` 移除 `hasPendingSchedulerTimer` 限制，只要在后台且调度器 `.idle`，每 5 秒持续巡检最新侧栏快照，确保新任务 5 秒内可唤醒。
