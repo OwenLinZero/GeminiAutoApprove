@@ -4,16 +4,16 @@
 
 面向 Apple Silicon 的 macOS 原生 Swift 菜单栏应用。在开启监听且未超时的时段内，自动全量通过 Gemini Desktop 的 Task 对话中出现的所有待确认授权卡片（不再按卡片类型拦截），同时保留定时自动暂停、二次读取校验、1.5 秒冷却、单次尝试去重、原消息结束复核、多对话并发防抢焦自动切回，以及脱敏日志与样式样本采集。传入 `--dry-run` 时严格保持只读观察，不触发任何点击或侧栏切换。
 
-## 当前有效基线（`0.1.0` 构建 `16`）
+## 当前有效基线（`0.1.0` 构建 `19`）
 
 | 维度 | 状态与说明 |
 | --- | --- |
-| 产品版本 | `0.1.0`（`CFBundleVersion = 16`），产物名 `GeminiAutoApprove.app`，Bundle ID `com.owenlinzero.GeminiAutoApprover`。 |
+| 产品版本 | `0.1.0`（`CFBundleVersion = 19`），产物名 `GeminiAutoApprove.app`，Bundle ID `com.owenlinzero.GeminiAutoApprover`。 |
 | 审批策略 | 开启监听后全量自动审批通过二次校验与按钮可用性检查的待确认卡片；`--dry-run` 保持只读观察。 |
-| 多对话并发调度 | `SidebarMatcher` 有界扫描（最多 12 条置顶 + 前 5 条非置顶、硬上限 20 行；`AXOutline` 游标 BFS 限制 256 节点 / 深度 16）+ `UserIdleGate`（非前台直接放行、前台需键鼠空闲 `>= 3.0s`，严禁强拉前台）+ `ConversationScheduler` 5 态防乒乓状态机（原会话 `selectedID == nil` 拒绝切出、`isAwaitingCard(for: nil)` 严格返回 `false`、切回成功/超时及点击失败按剩余候选安排冷却后复查）。 |
-| 稳定性护栏 | `SingleInstanceLock` 进程级单实例互斥锁、5 秒辅助功能权限健康检查与异常告警、瞬时重绘有限次补扫（`0.3s` / `0.6s` / `1.2s`）、脱敏本地日志与 `CardSamples/` 样式采样。 |
-| 单元测试通过 | `swift test` 共 **51 项 XCTest 全部通过（0 failures）**，覆盖状态机生命周期、无原会话拒绝切出、`nil sessionID` 防误判、连续 3 后台任务自动唤醒、有界 `AXOutline` BFS、防重放与稳定性边界。 |
-| 真机端到端实测 | 简体中文 Gemini Desktop UI 的单会话卡片识别、`AXObserver` 回调、单次 `AXPress` 与侧栏基础结构已于早期实机验证；**Build 15/16 的多对话并发自动切回与英文 Gemini Desktop UI 尚待真机端到端实测**（英文 UI 需先采样真实英文 AX 树后再适配）。 |
+| 多对话并发调度 | `SidebarMatcher` 有界扫描（最多 12 条置顶 + 前 5 条非置顶、硬上限 20 行；`AXOutline` 游标 BFS 限制 256 节点 / 深度 16）+ `UserIdleGate`（非前台直接放行、前台需键鼠空闲 `>= 30.0s` 挂机兜底，严禁强拉前台）+ 切后台 `0.3s` 唤醒与 5 秒后台定时巡检 + `ConversationScheduler` 防乒乓状态机（兼容侧栏 `AXPress` `-25205`、点完允许后 `.awaitingRetirement` 等待卡片退场再切回、假红旗/需人工确认三档指数退避 `15s → 120s → 600s` 且不阻塞其他任务）。 |
+| 稳定性护栏 | `SingleInstanceLock` 进程级单实例互斥锁、5 秒辅助功能权限健康检查与异常告警、瞬时重绘有限次补扫（`0.3s` / `0.6s` / `1.2s`）、脱敏本地时间日志（`yyyy-MM-dd HH:mm:ss`）与 `CardSamples/` 样式采样。 |
+| 单元测试通过 | `swift test` 共 **59 项 XCTest 全部通过（0 failures）**，覆盖状态机生命周期、退场等待与超时切回、`-25205` 兼容、后台巡检条件、假红旗三档指数退避、本地时间日志格式、有界 `AXOutline` BFS 与稳定性边界。 |
+| 真机端到端实测 | **简体中文 Gemini Desktop UI 下的单会话与 Build 19 多对话并发全链路（后台遮挡审批、前台 30 秒挂机兜底、假红旗三档指数退避且不阻塞其他任务、本机时间脱敏日志）均已真机实测通过**；英文 Gemini Desktop UI 仍待真实英文 AX 树采样验证后再适配。 |
 
 ## 实现约束
 
@@ -34,7 +34,7 @@
 
 ## 历史阶段存档
 
-> 以下内容保留 Phase 0 至 Phase 3（2026-12-05 ~ 2026-12-06）的早期探索、实机取证与只读基线记录，仅作历史参考；当前行为以顶部「当前有效基线（`0.1.0` 构建 `16`）」与 [CHANGELOG.md](CHANGELOG.md) 为准。
+> 以下内容保留 Phase 0 至 Phase 3（2026-12-05 ~ 2026-12-06）的早期探索、实机取证与只读基线记录，仅作历史参考；当前行为以顶部「当前有效基线（`0.1.0` 构建 `19`）」与 [CHANGELOG.md](CHANGELOG.md) 为准。
 
 ### 早期基线存档（2026-12-06，北京时间）
 
