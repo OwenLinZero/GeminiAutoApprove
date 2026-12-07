@@ -21,6 +21,38 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify release tag and ref
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: TAG_NAME '${TAG_NAME}' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Error: workflow_dispatch must run from refs/heads/main (got ${GITHUB_REF})" >&2
+              exit 1
+            fi
+            existing_tag="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")"
+            if [ -n "$existing_tag" ]; then
+              echo "Error: tag '${TAG_NAME}' already exists on origin" >&2
+              exit 1
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            tag_sha="$(git rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+            if [ "$head_sha" != "$tag_sha" ] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+              echo "Error: HEAD (${head_sha}) does not match tag '${TAG_NAME}' (${tag_sha})" >&2
+              exit 1
+            fi
+          fi
+
       - name: Run unit tests
         run: swift test
 
@@ -64,6 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           build_num="$(defaults read "$(pwd)/.build/GeminiAutoApprove.app/Contents/Info" CFBundleVersion)"
+          short_sha="$(git rev-parse --short=7 HEAD)"
           changelog_section=""
           if [ -f CHANGELOG.md ]; then
             changelog_section="$(awk '
@@ -90,8 +123,16 @@ jobs:
             echo ""
             echo "### 校验"
             echo "- \`${DMG_NAME}\` (Apple Silicon / macOS 13+)"
+            echo "- Commit: \`${short_sha}\`"
             echo "- SHA-256: \`${SHA256}\`"
           } > "$notes_file"
-          gh release create "$TAG_NAME" "$DMG_PATH" \
-            --title "GeminiAutoApprove ${TAG_NAME#v} (Build ${build_num})" \
+          release_args=(
+            "$TAG_NAME"
+            "$DMG_PATH"
+            --title "GeminiAutoApprove ${TAG_NAME#v} (Build ${build_num})"
             --notes-file "$notes_file"
+          )
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            release_args+=(--target "$GITHUB_SHA")
+          fi
+          gh release create "${release_args[@]}"
