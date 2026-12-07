@@ -88,4 +88,43 @@ final class AttemptGateTests: XCTestCase {
         XCTAssertNil(gate.previous(in: firstConv))
         XCTAssertNil(gate.considerationBlockReason(overflowCard, in: overflowConv))
     }
+
+    func testSessionIDDeduplicatesAcrossTitleRenameAndSeparatesSameTitle() {
+        var gate = AttemptGate()
+        let window = AXUIElementCreateApplication(80_000)
+        let initial = Conversation(window: window, title: "新对话", sessionID: "sidebar.conversation.c_aaaa1111")
+        let renamed = Conversation(window: window, title: "自动生成的新标题", sessionID: "sidebar.conversation.c_aaaa1111")
+        let siblingSameTitle = Conversation(window: window, title: "自动生成的新标题", sessionID: "sidebar.conversation.c_bbbb2222")
+
+        XCTAssertEqual(initial, renamed)
+        XCTAssertEqual(initial.hashValue, renamed.hashValue)
+        XCTAssertNotEqual(renamed, siblingSameTitle)
+
+        let firstCard = card(80_001, 80_002, 80_003)
+        let siblingCard = card(80_011, 80_012, 80_013)
+        gate.record(firstCard, in: initial)
+
+        XCTAssertEqual(gate.previous(in: renamed), firstCard)
+        XCTAssertNil(gate.previous(in: siblingSameTitle))
+        XCTAssertTrue(gate.permits(siblingCard, in: siblingSameTitle, previousIsRetired: false))
+    }
+
+    func testNilSessionIDFallsBackToWindowAndTitle() {
+        var gate = AttemptGate()
+        let window = AXUIElementCreateApplication(81_000)
+        let convA = Conversation(window: window, title: "Same Title", sessionID: nil)
+        let convASame = Conversation(window: window, title: "Same Title")
+        let convB = Conversation(window: window, title: "Different Title", sessionID: nil)
+        let convWithID = Conversation(window: window, title: "Same Title", sessionID: "sidebar.conversation.c_cccc3333")
+
+        XCTAssertEqual(convA, convASame)
+        XCTAssertNotEqual(convA, convB)
+        XCTAssertNotEqual(convA, convWithID)
+
+        let entry = card(81_001, 81_002, 81_003)
+        gate.record(entry, in: convA)
+        XCTAssertEqual(gate.previous(in: convASame), entry)
+        XCTAssertNil(gate.previous(in: convB))
+        XCTAssertNil(gate.previous(in: convWithID))
+    }
 }
