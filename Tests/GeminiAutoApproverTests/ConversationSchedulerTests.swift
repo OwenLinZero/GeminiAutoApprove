@@ -291,4 +291,205 @@ final class ConversationSchedulerTests: XCTestCase {
         XCTAssertFalse(monitor2.checkAccessibilityHealth())
         XCTAssertEqual(monitor2.schedulerState, .idle)
     }
+
+    func testRefusesBackgroundSwitchWhenSelectedSessionIsNil() {
+        let now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        let action = scheduler.tick(
+            selectedID: nil,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(action, .none)
+        XCTAssertEqual(scheduler.state, .idle)
+    }
+
+    func testNilSessionIDNeverMatchesAwaitingCard() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+
+        XCTAssertTrue(scheduler.isAwaitingCard(for: targetID))
+        XCTAssertFalse(scheduler.isAwaitingCard(for: originID))
+        XCTAssertFalse(scheduler.isAwaitingCard(for: nil))
+    }
+
+    func testThreeConsecutiveBackgroundTasksWakeAutomaticallyWithoutNewAXEvents() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var scheduler = ConversationScheduler(now: { now })
+        let targets = [
+            "sidebar.conversation.c_batch00000001",
+            "sidebar.conversation.c_batch00000002",
+            "sidebar.conversation.c_batch00000003",
+        ]
+
+        for (index, target) in targets.enumerated() {
+            let remainingBefore = Array(targets[index...])
+            let remainingAfter = Array(targets[(index + 1)...])
+
+            let switchAction = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: remainingBefore,
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            XCTAssertEqual(switchAction, .pressConversation(sessionID: target, logMessage: "正在切换至后台待审批会话"))
+
+            now += .milliseconds(100)
+            _ = scheduler.tick(
+                selectedID: target,
+                backgroundCandidateIDs: remainingAfter,
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            XCTAssertTrue(scheduler.isAwaitingCard(for: target))
+
+            now += .milliseconds(100)
+            let returnAction = scheduler.finishTargetAttempt(succeeded: true)
+            XCTAssertEqual(returnAction, .pressConversation(sessionID: originID, logMessage: "后台审批已处理，正在切回原会话"))
+
+            now += .milliseconds(100)
+            let landedAction = scheduler.tick(
+                selectedID: originID,
+                backgroundCandidateIDs: remainingAfter,
+                hasActiveCardInCurrentSession: false,
+                dryRun: false,
+                idleGate: gate
+            )
+            if remainingAfter.isEmpty {
+                XCTAssertEqual(landedAction, .logOnly("已切回原会话"))
+            } else if case .logAndScheduleCheck(let message, let delay) = landedAction {
+                XCTAssertEqual(message, "已切回原会话")
+                XCTAssertEqual(delay, 0.5, accuracy: 0.01)
+                now += .milliseconds(Int64((delay * 1_000).rounded(.up)))
+            } else {
+                XCTFail("Expected logAndScheduleCheck when remaining candidates exist, got \(landedAction)")
+            }
+        }
+    }
+
+    func testReturnTimeoutAndPressFailureScheduleFollowUpOnlyWhenCandidatesRemain() {
+        var now = ContinuousClock.now
+        let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
+        var scheduler = ConversationScheduler(now: { now })
+
+        // 1. returningTo timeout WITH remaining candidates -> logAndScheduleCheck
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID, thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        _ = scheduler.finishTargetAttempt(succeeded: true)
+        now += .milliseconds(1_600)
+        let timeoutWithCandidates = scheduler.tick(
+            selectedID: targetID,
+            backgroundCandidateIDs: [thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        if case .logAndScheduleCheck(let message, let delay) = timeoutWithCandidates {
+            XCTAssertEqual(message, "切回原会话超时，已进入冷却")
+            XCTAssertEqual(delay, 0.5, accuracy: 0.01)
+        } else {
+            XCTFail("Expected logAndScheduleCheck on return timeout with candidates, got \(timeoutWithCandidates)")
+        }
+
+        // 2. returningTo timeout WITHOUT remaining candidates -> logOnly
+        now += .milliseconds(600)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        now += .milliseconds(100)
+        _ = scheduler.tick(
+            selectedID: thirdID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        _ = scheduler.finishTargetAttempt(succeeded: true)
+        now += .milliseconds(1_600)
+        let timeoutWithoutCandidates = scheduler.tick(
+            selectedID: thirdID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(timeoutWithoutCandidates, .logOnly("切回原会话超时，已进入冷却"))
+
+        // 3. handlePressFailure WITH remaining candidates -> returns cooldown delay
+        now += .seconds(11)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [targetID, thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        let retryDelay = scheduler.handlePressFailure(hasBackgroundCandidates: true)
+        XCTAssertNotNil(retryDelay)
+        XCTAssertEqual(retryDelay ?? 0, 0.5, accuracy: 0.01)
+
+        // 4. handlePressFailure WITHOUT remaining candidates -> returns nil
+        now += .milliseconds(600)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [thirdID],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertNil(scheduler.handlePressFailure(hasBackgroundCandidates: false))
+
+        // 5. handlePressFailure from idle -> returns nil
+        now += .milliseconds(600)
+        _ = scheduler.tick(
+            selectedID: originID,
+            backgroundCandidateIDs: [],
+            hasActiveCardInCurrentSession: false,
+            dryRun: false,
+            idleGate: gate
+        )
+        XCTAssertEqual(scheduler.state, .idle)
+        XCTAssertNil(scheduler.handlePressFailure(hasBackgroundCandidates: true))
+    }
 }

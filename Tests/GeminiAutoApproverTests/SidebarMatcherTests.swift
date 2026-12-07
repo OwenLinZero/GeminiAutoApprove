@@ -104,4 +104,56 @@ final class SidebarMatcherTests: XCTestCase {
         let fakeWindow = AXUIElementCreateApplication(99_999)
         XCTAssertNil(matcher.snapshot(in: fakeWindow))
     }
+
+    func testOutlineBFSRespectsNodeBudgetAndReturnsFallback() {
+        // Tree: 0 -> [1 (fallback AXOutline), 2, 3, 4, 5, 6 (named Sidebar)]
+        // With maxNodes = 4, only nodes 0, 1, 2, 3 are visited; node 6 is beyond budget.
+        let childrenMap: [Int: [Int]] = [
+            0: [1, 2, 3, 4, 5, 6],
+        ]
+        var visited: [Int] = []
+        let found = SidebarMatcher.findSidebarOutline(
+            from: 0,
+            maxNodes: 4,
+            maxDepth: 16,
+            role: { node in
+                visited.append(node)
+                return (node == 1 || node == 6) ? kAXOutlineRole : kAXGroupRole
+            },
+            description: { node in
+                node == 6 ? "Sidebar" : nil
+            },
+            children: { childrenMap[$0] }
+        )
+
+        XCTAssertEqual(found, 1)
+        XCTAssertEqual(visited, [0, 1, 2, 3])
+    }
+
+    func testOutlineBFSRespectsDepthBudget() {
+        // Linear chain 0 -> 1 -> 2 -> 3 -> 4 (named "边栏")
+        // With maxDepth = 2, nodes at depth 0, 1, 2 are visited; depth 3+ are never expanded.
+        var visited: [Int] = []
+        var childrenLookups: [Int] = []
+        let found = SidebarMatcher.findSidebarOutline(
+            from: 0,
+            maxNodes: 256,
+            maxDepth: 2,
+            role: { node in
+                visited.append(node)
+                return node == 4 ? kAXOutlineRole : kAXGroupRole
+            },
+            description: { node in
+                node == 4 ? "边栏" : nil
+            },
+            children: { node in
+                childrenLookups.append(node)
+                return node < 4 ? [node + 1] : []
+            }
+        )
+
+        XCTAssertNil(found)
+        XCTAssertEqual(visited, [0, 1, 2])
+        XCTAssertEqual(childrenLookups, [0, 1])
+    }
 }

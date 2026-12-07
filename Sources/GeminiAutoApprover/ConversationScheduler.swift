@@ -2,8 +2,8 @@ import Foundation
 
 enum SchedulerState: Equatable {
     case idle
-    case switchingTo(targetID: String, returnTo: String?, startedAt: ContinuousClock.Instant)
-    case awaitingCard(targetID: String, returnTo: String?, enteredAt: ContinuousClock.Instant)
+    case switchingTo(targetID: String, returnTo: String, startedAt: ContinuousClock.Instant)
+    case awaitingCard(targetID: String, returnTo: String, enteredAt: ContinuousClock.Instant)
     case returningTo(originID: String, startedAt: ContinuousClock.Instant)
     case cooldown(until: ContinuousClock.Instant)
 }
@@ -13,6 +13,7 @@ enum SchedulerAction: Equatable {
     case pressConversation(sessionID: String, logMessage: String)
     case scheduleCheck(after: TimeInterval)
     case logOnly(String)
+    case logAndScheduleCheck(String, after: TimeInterval)
 }
 
 struct ConversationScheduler {
@@ -55,7 +56,6 @@ struct ConversationScheduler {
 
     func isAwaitingCard(for sessionID: String?) -> Bool {
         guard case .awaitingCard(let targetID, _, _) = state else { return false }
-        guard let sessionID else { return true }
         return sessionID == targetID
     }
 
@@ -96,12 +96,12 @@ struct ConversationScheduler {
                 }
                 return .none
             }
+            guard let originID = selectedID, originID != targetID else { return .none }
             switch idleGate.decision() {
             case .deferUntilIdle(let retryAfter):
                 return .scheduleCheck(after: retryAfter)
             case .allow:
-                let returnTo = (selectedID != targetID) ? selectedID : nil
-                state = .switchingTo(targetID: targetID, returnTo: returnTo, startedAt: current)
+                state = .switchingTo(targetID: targetID, returnTo: originID, startedAt: current)
                 return .pressConversation(sessionID: targetID, logMessage: "正在切换至后台待审批会话")
             }
 
@@ -124,8 +124,7 @@ struct ConversationScheduler {
                 return beginReturn(
                     originID: returnTo,
                     at: current,
-                    logMessage: "后台会话切换超时，正在切回原会话并进入冷却",
-                    noOriginLog: "后台会话切换超时，已进入冷却"
+                    logMessage: "后台会话切换超时，正在切回原会话并进入冷却"
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -145,8 +144,7 @@ struct ConversationScheduler {
                 return beginReturn(
                     originID: returnTo,
                     at: current,
-                    logMessage: "后台会话等待超时，正在切回原会话并进入冷却",
-                    noOriginLog: "后台会话等待超时，已进入冷却"
+                    logMessage: "后台会话等待超时，正在切回原会话并进入冷却"
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -157,13 +155,19 @@ struct ConversationScheduler {
                 return .logOnly("检测到用户正在操作，已结束切回流程")
             }
             if selectedID == originID {
-                state = .cooldown(until: current + globalCooldown)
-                return .logOnly("已切回原会话")
+                return enterCooldown(
+                    at: current,
+                    logMessage: "已切回原会话",
+                    hasBackgroundCandidates: !backgroundCandidateIDs.isEmpty
+                )
             }
             let deadline = startedAt + returnTimeout
             if current >= deadline {
-                state = .cooldown(until: current + globalCooldown)
-                return .logOnly("切回原会话超时，已进入冷却")
+                return enterCooldown(
+                    at: current,
+                    logMessage: "切回原会话超时，已进入冷却",
+                    hasBackgroundCandidates: !backgroundCandidateIDs.isEmpty
+                )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
 
@@ -181,39 +185,49 @@ struct ConversationScheduler {
         return beginReturn(
             originID: returnTo,
             at: current,
-            logMessage: succeeded ? "后台审批已处理，正在切回原会话" : "后台审批未通过或失败，正在切回原会话并进入冷却",
-            noOriginLog: succeeded ? "后台审批已处理，已进入冷却" : "后台审批未通过或失败，已进入冷却"
+            logMessage: succeeded ? "后台审批已处理，正在切回原会话" : "后台审批未通过或失败，正在切回原会话并进入冷却"
         )
     }
 
-    mutating func handlePressFailure() {
+    @discardableResult
+    mutating func handlePressFailure(hasBackgroundCandidates: Bool = false) -> TimeInterval? {
         let current = now()
+        let cooldownUntil = current + globalCooldown
         switch state {
         case .switchingTo(let targetID, _, _):
             targetCooldowns[targetID] = current + targetCooldown
-            state = .cooldown(until: current + globalCooldown)
+            state = .cooldown(until: cooldownUntil)
         case .awaitingCard(let targetID, _, _):
             targetCooldowns[targetID] = current + targetCooldown
-            state = .cooldown(until: current + globalCooldown)
+            state = .cooldown(until: cooldownUntil)
         case .returningTo:
-            state = .cooldown(until: current + globalCooldown)
+            state = .cooldown(until: cooldownUntil)
         case .idle, .cooldown:
-            break
+            return nil
         }
+        return hasBackgroundCandidates ? remainingSeconds(from: current, to: cooldownUntil) : nil
     }
 
     private mutating func beginReturn(
-        originID: String?,
+        originID: String,
+        at current: ContinuousClock.Instant,
+        logMessage: String
+    ) -> SchedulerAction {
+        state = .returningTo(originID: originID, startedAt: current)
+        return .pressConversation(sessionID: originID, logMessage: logMessage)
+    }
+
+    private mutating func enterCooldown(
         at current: ContinuousClock.Instant,
         logMessage: String,
-        noOriginLog: String
+        hasBackgroundCandidates: Bool
     ) -> SchedulerAction {
-        if let originID {
-            state = .returningTo(originID: originID, startedAt: current)
-            return .pressConversation(sessionID: originID, logMessage: logMessage)
+        let cooldownUntil = current + globalCooldown
+        state = .cooldown(until: cooldownUntil)
+        if hasBackgroundCandidates {
+            return .logAndScheduleCheck(logMessage, after: remainingSeconds(from: current, to: cooldownUntil))
         }
-        state = .cooldown(until: current + globalCooldown)
-        return .logOnly(noOriginLog)
+        return .logOnly(logMessage)
     }
 
     private mutating func pruneCooldowns(at current: ContinuousClock.Instant) {
