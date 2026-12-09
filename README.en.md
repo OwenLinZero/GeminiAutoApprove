@@ -4,7 +4,7 @@
 
 A native Swift macOS menu bar app for Apple Silicon Macs that automatically approves pending permission cards in Gemini Desktop Task conversations while monitoring is active, including idle-gated multi-conversation auto-switching and guaranteed return.
 
-> The current version (`0.1.2`, Build `19`) automatically clicks **Allow** on all Gemini permission cards that pass double-read verification (regardless of card category), with `0.3s` deactivation wakeup and 5-second background polling when Gemini is in the background/occluded, zero-interruption foreground handling (`>= 30s` idle fallback), card-retirement waiting before returning, 3-tier exponential backoff (`15s → 120s → 600s` cap) for false-flag or manual-attention sessions without blocking other tasks, and local-time logging. To observe without clicking or switching conversations, launch from Terminal with `--dry-run`. See [CHANGELOG.md](CHANGELOG.md) for full release history.
+> The current version (`0.1.0`, Build `19`) automatically clicks **Allow** on all Gemini permission cards that pass double-read verification (regardless of card category), with `0.3s` deactivation wakeup and 5-second background polling when Gemini is in the background/occluded, zero-interruption foreground handling (`>= 30s` idle fallback), card-retirement waiting before returning, 3-tier exponential backoff (`15s → 120s → 600s` cap) for false-flag or manual-attention sessions without blocking other tasks, and local-time logging. To observe without clicking or switching conversations, launch from Terminal with `--dry-run`. See [CHANGELOG.md](CHANGELOG.md) for full release history.
 >
 > **UI Language Note**: Approval card recognition is currently verified against the Simplified Chinese Gemini Desktop UI (`允许` / `正在等待输入`). Adapting to the English Gemini Desktop UI requires verifying against a real English Accessibility (AX) tree separately rather than guessing card text.
 
@@ -47,6 +47,10 @@ The script outputs `.build/GeminiAutoApprove.app`. Quit any running older build,
 ## Feedback
 
 Please open a GitHub Issue with your macOS, Gemini Desktop, and app versions along with reproduction steps. Remove any account names, local paths, repository names, or request arguments from logs or screenshots before sharing.
+
+## Community
+
+- [LINUX DO](https://linux.do) — A new ideal tech community for developers and AI builders.
 
 ## License
 
