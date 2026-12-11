@@ -476,6 +476,12 @@ final class GeminiMonitor {
         enabled && !dryRun && !isFrontmost && schedulerState == .idle
     }
 
+    func clearPressIssueIfNeeded() {
+        guard case .pressFailed = issue else { return }
+        issue = nil
+        onStateChange?()
+    }
+
     func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {
         if !canPress {
             return ("允许按钮暂不可用，等待重试", true)
@@ -485,6 +491,7 @@ final class GeminiMonitor {
         }
         let pressResult = pressAction()
         if pressResult == .success {
+            clearPressIssueIfNeeded()
             return ("已触发允许点击", false)
         }
         issue = .pressFailed(pressResult.rawValue)
@@ -567,6 +574,7 @@ final class GeminiMonitor {
                     return
                 }
                 gate.clear(in: conversation)
+                clearPressIssueIfNeeded()
                 status(dryRun ? "卡片结束等待确认 · 只读观察" : "卡片结束等待确认", reason: reason)
                 if scheduler.isAwaitingRetirement(for: conversation.sessionID) {
                     let returnAction = scheduler.finishTargetAttempt(.succeeded)
