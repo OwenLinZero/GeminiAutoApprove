@@ -3,7 +3,7 @@ import Foundation
 
 struct CardSample: Codable, Hashable {
     enum Controls: String, Codable {
-        case allowCancel, allowReject, missing, ambiguous, unreadable
+        case allowCancel, allowReject, continueStop, missing, ambiguous, unreadable
     }
 
     let controls: Controls
