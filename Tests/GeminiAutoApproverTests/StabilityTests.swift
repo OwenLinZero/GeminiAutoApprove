@@ -70,6 +70,13 @@ final class StabilityTests: XCTestCase {
         XCTAssertEqual(liveMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
 
         let liveSuccessMonitor = GeminiMonitor(samples: samples, dryRun: false)
+        _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+        XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
+        liveSuccessMonitor.clearPressIssueIfNeeded()
+        XCTAssertNil(liveSuccessMonitor.issue)
+
+        _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+        XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
         let succeeded = liveSuccessMonitor.recordPressOutcome(canPress: true) { .success }
         XCTAssertFalse(succeeded.shouldRetry)
         XCTAssertEqual(succeeded.outcome, "已触发允许点击")
