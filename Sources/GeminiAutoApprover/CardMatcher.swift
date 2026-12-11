@@ -12,6 +12,9 @@ struct CardLabels {
     let continueID = "tab_stop_继续"
     let stopID = "tab_stop_停止"
     let continueLabel = "继续"
+    let continueEnID = "tab_stop_Continue"
+    let stopEnID = "tab_stop_Stop"
+    let continueEnLabel = "Continue"
 }
 
 enum ButtonMatch: Equatable {
@@ -200,9 +203,11 @@ struct CardMatcher {
 
     static func matchButtons(ids: [String?], labels: CardLabels = CardLabels()) -> ButtonMatch {
         let hasAllowGroup = ids.contains(labels.allowID) || ids.contains(labels.cancelID) || ids.contains(labels.rejectID)
-        let hasContinueGroup = ids.contains(labels.continueID) || ids.contains(labels.stopID)
-        guard hasAllowGroup || hasContinueGroup else { return .none }
-        guard !(hasAllowGroup && hasContinueGroup) else { return .ambiguous }
+        let hasContinueZhGroup = ids.contains(labels.continueID) || ids.contains(labels.stopID)
+        let hasContinueEnGroup = ids.contains(labels.continueEnID) || ids.contains(labels.stopEnID)
+        let activeGroupCount = (hasAllowGroup ? 1 : 0) + (hasContinueZhGroup ? 1 : 0) + (hasContinueEnGroup ? 1 : 0)
+        guard activeGroupCount > 0 else { return .none }
+        guard activeGroupCount == 1 else { return .ambiguous }
 
         if hasAllowGroup {
             let firstAllow = ids.firstIndex(of: labels.allowID)
@@ -217,12 +222,15 @@ struct CardMatcher {
             )
         }
 
-        let firstContinue = ids.firstIndex(of: labels.continueID)
-        let stops = ids.compactMap { $0 }.filter { $0 == labels.stopID }
+        let confirmID = hasContinueEnGroup ? labels.continueEnID : labels.continueID
+        let stopID = hasContinueEnGroup ? labels.stopEnID : labels.stopID
+        let expectedLabel = hasContinueEnGroup ? labels.continueEnLabel : labels.continueLabel
+        let firstContinue = ids.firstIndex(of: confirmID)
+        let stops = ids.compactMap { $0 }.filter { $0 == stopID }
         guard ids.count == 2, let firstContinue, stops.count == 1 else { return .ambiguous }
         return .matched(
             confirmIndex: firstContinue,
-            expectedLabel: labels.continueLabel,
+            expectedLabel: expectedLabel,
             rejects: false,
             controls: .continueStop
         )
