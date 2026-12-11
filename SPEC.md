@@ -4,16 +4,16 @@
 
 面向 Apple Silicon 的 macOS 原生 Swift 菜单栏应用。在开启监听且未超时的时段内，自动全量通过 Gemini Desktop 的 Task 对话中出现的所有待确认授权卡片（不再按卡片类型拦截），同时保留定时自动暂停、二次读取校验、1.5 秒冷却、单次尝试去重、原消息结束复核、多对话并发防抢焦自动切回，以及脱敏日志与样式样本采集。传入 `--dry-run` 时严格保持只读观察，不触发任何点击或侧栏切换。
 
-## 当前有效基线（`0.1.2` 构建 `19`）
+## 当前有效基线（`0.1.3` 构建 `20`）
 
 | 维度 | 状态与说明 |
 | --- | --- |
-| 产品版本 | `0.1.2`（`CFBundleVersion = 19`），产物名 `GeminiAutoApprove.app`，Bundle ID `com.owenlinzero.GeminiAutoApprover`。 |
-| 审批策略 | 开启监听后全量自动审批通过二次校验与按钮可用性检查的待确认卡片；`--dry-run` 保持只读观察。 |
+| 产品版本 | `0.1.3`（`CFBundleVersion = 20`），产物名 `GeminiAutoApprove.app`，Bundle ID `com.owenlinzero.GeminiAutoApprover`。 |
+| 审批策略 | 开启监听后全量自动审批通过二次校验与按钮可用性检查的待确认卡片（涵盖 `允许/取消或拒绝` 及中英文 `继续/停止`、`Continue`/`Stop` 确认卡）；`--dry-run` 保持只读观察。 |
 | 多对话并发调度 | `SidebarMatcher` 有界扫描（最多 12 条置顶 + 前 5 条非置顶、硬上限 20 行；`AXOutline` 游标 BFS 限制 256 节点 / 深度 16）+ `UserIdleGate`（非前台直接放行、前台需键鼠空闲 `>= 30.0s` 挂机兜底，严禁强拉前台）+ 切后台 `0.3s` 唤醒与 5 秒后台定时巡检 + `ConversationScheduler` 防乒乓状态机（兼容侧栏 `AXPress` `-25205`、点完允许后 `.awaitingRetirement` 等待卡片退场再切回、假红旗/需人工确认三档指数退避 `15s → 120s → 600s` 且不阻塞其他任务）。 |
-| 稳定性护栏 | `SingleInstanceLock` 进程级单实例互斥锁、5 秒辅助功能权限健康检查与异常告警、瞬时重绘有限次补扫（`0.3s` / `0.6s` / `1.2s`）、脱敏本地时间日志（`yyyy-MM-dd HH:mm:ss`）与 `CardSamples/` 样式采样。 |
-| 单元测试通过 | `swift test` 共 **59 项 XCTest 全部通过（0 failures）**，覆盖状态机生命周期、退场等待与超时切回、`-25205` 兼容、后台巡检条件、假红旗三档指数退避、本地时间日志格式、有界 `AXOutline` BFS 与稳定性边界。 |
-| 真机端到端实测 | **简体中文 Gemini Desktop UI 下的单会话与 Build 19 多对话并发全链路（后台遮挡审批、前台 30 秒挂机兜底、假红旗三档指数退避且不阻塞其他任务、本机时间脱敏日志）均已真机实测通过**；英文 Gemini Desktop UI 仍待真实英文 AX 树采样验证后再适配。 |
+| 稳定性护栏 | `SingleInstanceLock` 进程级单实例互斥锁、5 秒辅助功能权限健康检查与异常告警（卡片退场或后续点击成功后自动清除 `.pressFailed` 橙色告警）、瞬时重绘有限次补扫（`0.3s` / `0.6s` / `1.2s`）、脱敏本地时间日志（`yyyy-MM-dd HH:mm:ss`）与 `CardSamples/` 样式采样。 |
+| 单元测试通过 | `swift test` 共 **62 项 XCTest 全部通过（0 failures）**，覆盖中英文「继续/停止」与 `Continue`/`Stop` 按钮匹配与歧义拒绝、`.pressFailed` 自动消警恢复、状态机生命周期、退场等待与超时切回、`-25205` 兼容、后台巡检条件、假红旗三档指数退避、本地时间日志格式、有界 `AXOutline` BFS 与稳定性边界。 |
+| 真机端到端实测 | **简体中文 Gemini Desktop UI 下的单会话、中英文混合系统弹窗卡（`继续`/`停止` 与 `Continue`/`Stop`）及多对话并发全链路（后台遮挡审批、前台 30 秒挂机兜底、假红旗三档指数退避且不阻塞其他任务、本机时间脱敏日志）均已真机采集与实测验证**；全英文 Gemini Desktop UI（非 `正在等待输入` 等待标记）仍待真实全英文 AX 树采样后再适配。 |
 
 ## 实现约束
 
@@ -230,7 +230,7 @@ AXWindow (11)
 ### 菜单栏与应用图标
 
 - `MenuBarIcon.swift` 使用用户提供的 AppKit 路径绘制四角星和圆端对勾。暂停态使用系统模板着色。运行态的星芒使用随外观变化的 `labelColor`，对勾保留用户指定的 sRGB 绿色。
-- `Assets/AppIcon-1024.png` 是原图，棋盘格写在像素内。`Assets/AppIcon.icns` 用原生 `NSImage` 沿图形底板以连续超椭圆裁切，保留真正的透明边缘，再用 `iconutil` 封装常规与 Retina 尺寸。打包脚本在签名前将该文件放进 `Contents/Resources/`，由 `CFBundleIconFile` 引用。部署用的 ICNS 已随源码保存，常规打包直接读取它。
+- `Assets/AppIcon-1024.png` 是原图，棋盘格写在像素内。`Assets/AppIcon.icns` 用原生 `NSImage` 沿底板以连续超椭圆裁切，保留真正的透明边缘，再用 `iconutil` 封装常规与 Retina 尺寸。打包脚本在签名前将该文件放进 `Contents/Resources/`，由 `CFBundleIconFile` 引用。部署用的 ICNS 已随源码保存，常规打包直接读取它。
 
 ### 卡片分类与批准依据
 
