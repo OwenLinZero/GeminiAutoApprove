@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-11 · 0.1.3（构建 20）· 支持中英文继续/停止确认卡与自动清除点击失败告警
+
+- 支持中文「继续 / 停止」（`tab_stop_继续` / `tab_stop_停止`）确认卡自动审批（PR #19）：在 `CardMatcher` 中抽象互斥按钮组匹配 `matchButtons(ids:labels:)` 与标题解析 `confirmLabel(from:)`，并在 `CardSample.Controls` 新增 `continueStop` 样式分类。
+- 卡片退场或后续点击成功后自动清除点击返回失败橙色告警（PR #20）：在 `GeminiMonitor` 新增 `clearPressIssueIfNeeded()`，当 `AXPress` 因通信超时或按钮卸载返回 `-25204` 后，一旦观测到 `卡片结束等待确认` 或后续点击返回 `.success` 即自动清除 `.pressFailed` 异常并刷新菜单栏图标（权限撤销与容量上限告警不受影响）。
+- 支持英文 `Continue / Stop`（`tab_stop_Continue` / `tab_stop_Stop`）确认卡自动审批（PR #21）：在 `CardMatcher` 中新增英文按钮对匹配规则并严格隔离跨语言混用/残缺歧义，补充对应单元测试（62 项 XCTest 全部通过）。
+
 ## 2026-12-07 · 0.1.2（构建 19）· 假红旗指数退避、解除后台巡检屏蔽与本地时间日志
 
 - 假红旗与需人工确认会话改为三档指数退避（`15s → 120s → 600s` 封顶）：`ConversationScheduler` 新增 `defaultEmptyCardBackoffSchedule` 与 `emptyCardStreak`（含 `emptyCardStreakCount(for:)` 只读查询），仅在 `.idle` 时清理已消失的红旗记录（严禁在 `.switchingTo` / `.awaitingCard` / `.awaitingRetirement` 选中期间误清），`.succeeded` 时立即清零；普通 `.failed` 仍保持 `10s` `targetCooldown`。
