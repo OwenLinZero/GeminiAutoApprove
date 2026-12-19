@@ -10,6 +10,29 @@ final class AttemptGateTests: XCTestCase {
                      button: AXUIElementCreateApplication(button))
     }
 
+    func testRedrawDuringSidebarLossMustRemainBlocked() {
+        var gate = AttemptGate()
+        let known = Conversation(window: conversation.window, title: conversation.title, sessionID: "A")
+        gate.record(card(60_001, 60_002, 60_003), in: known)
+        let redraw = card(60_001, 60_010, 60_011)
+        XCTAssertFalse(gate.canConsider(redraw, in: known))
+        XCTAssertFalse(gate.permits(redraw, in: conversation, previousIsRetired: false))
+    }
+
+    func testHistoryRotationDoesNotUnlockUnresolvedRowInSameSession() {
+        var gate = AttemptGate()
+        let first = card(60_001, 60_002, 60_003)
+        gate.record(first, in: conversation)
+        let other = Conversation(window: conversation.window, title: "Other")
+        for i in 0..<AttemptGate.historyLimit {
+            let base = pid_t(61_000 + i * 3)
+            gate.record(card(base, base + 1, base + 2), in: other)
+            gate.clear(in: other)
+        }
+        XCTAssertEqual(gate.unresolvedCount, 1)
+        XCTAssertEqual(gate.considerationBlockReason(first, in: conversation), .sameRowRedraw)
+    }
+
     func testSecondCardRequiresEvidenceEarlierMessageIsNoLongerWaiting() {
         var gate = AttemptGate()
         let first = card(60_001, 60_002, 60_003)
@@ -126,5 +149,16 @@ final class AttemptGateTests: XCTestCase {
         XCTAssertEqual(gate.previous(in: convASame), entry)
         XCTAssertNil(gate.previous(in: convB))
         XCTAssertNil(gate.previous(in: convWithID))
+    }
+
+    func testRestoredSessionIDBlocksSharedCardOrButtonOnlyInSameWindow() {
+        var gate = AttemptGate()
+        gate.record(card(60_001, 60_002, 60_003), in: conversation)
+        let restored = Conversation(window: conversation.window, title: "Renamed", sessionID: "A")
+        let other = Conversation(window: AXUIElementCreateApplication(60_100), title: "Renamed", sessionID: "A")
+        for redraw in [card(60_010, 60_002, 60_011), card(60_010, 60_012, 60_003)] {
+            XCTAssertEqual(gate.considerationBlockReason(redraw, in: restored), .sameRowRedraw)
+            XCTAssertNil(gate.considerationBlockReason(redraw, in: other))
+        }
     }
 }

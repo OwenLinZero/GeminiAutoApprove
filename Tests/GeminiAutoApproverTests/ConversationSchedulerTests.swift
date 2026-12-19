@@ -68,7 +68,7 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        XCTAssertEqual(step4, .logOnly("已切回原会话"))
+        XCTAssertEqual(step4, .logAndScheduleCheck("已切回原会话", after: 0.5))
         XCTAssertEqual(scheduler.state, .cooldown(until: now + ConversationScheduler.defaultGlobalCooldown))
 
         // 5. cooldown -> idle
@@ -426,19 +426,17 @@ final class ConversationSchedulerTests: XCTestCase {
                 dryRun: false,
                 idleGate: gate
             )
-            if remainingAfter.isEmpty {
-                XCTAssertEqual(landedAction, .logOnly("已切回原会话"))
-            } else if case .logAndScheduleCheck(let message, let delay) = landedAction {
+            if case .logAndScheduleCheck(let message, let delay) = landedAction {
                 XCTAssertEqual(message, "已切回原会话")
                 XCTAssertEqual(delay, 0.5, accuracy: 0.01)
                 now += .milliseconds(Int64((delay * 1_000).rounded(.up)))
             } else {
-                XCTFail("Expected logAndScheduleCheck when remaining candidates exist, got \(landedAction)")
+                XCTFail("Expected logAndScheduleCheck after every return, got \(landedAction)")
             }
         }
     }
 
-    func testReturnTimeoutAndPressFailureScheduleFollowUpOnlyWhenCandidatesRemain() {
+    func testReturnTimeoutAndPressFailureAlwaysScheduleCooldownWakeup() {
         var now = ContinuousClock.now
         let gate = UserIdleGate(isGeminiFrontmost: { false }, idleSeconds: { 10 })
         var scheduler = ConversationScheduler(now: { now })
@@ -475,7 +473,7 @@ final class ConversationSchedulerTests: XCTestCase {
             XCTFail("Expected logAndScheduleCheck on return timeout with candidates, got \(timeoutWithCandidates)")
         }
 
-        // 2. returningTo timeout WITHOUT remaining candidates -> logOnly
+        // 2. returningTo timeout WITHOUT remaining candidates -> still schedule
         now += .milliseconds(600)
         _ = scheduler.tick(
             selectedID: originID,
@@ -501,7 +499,7 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        XCTAssertEqual(timeoutWithoutCandidates, .logOnly("切回原会话超时，已进入冷却"))
+        XCTAssertEqual(timeoutWithoutCandidates, .logAndScheduleCheck("切回原会话超时，已进入冷却", after: 0.5))
 
         // 3. handlePressFailure WITH remaining candidates -> returns cooldown delay
         now += .seconds(11)
@@ -512,11 +510,11 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        let retryDelay = scheduler.handlePressFailure(hasBackgroundCandidates: true)
+        let retryDelay = scheduler.handlePressFailure()
         XCTAssertNotNil(retryDelay)
         XCTAssertEqual(retryDelay ?? 0, 0.5, accuracy: 0.01)
 
-        // 4. handlePressFailure WITHOUT remaining candidates -> returns nil
+        // 4. handlePressFailure WITHOUT remaining candidates -> still schedule
         now += .milliseconds(600)
         _ = scheduler.tick(
             selectedID: originID,
@@ -525,7 +523,7 @@ final class ConversationSchedulerTests: XCTestCase {
             dryRun: false,
             idleGate: gate
         )
-        XCTAssertNil(scheduler.handlePressFailure(hasBackgroundCandidates: false))
+        XCTAssertEqual(scheduler.handlePressFailure(), 0.5)
 
         // 5. handlePressFailure from idle -> returns nil
         now += .milliseconds(600)
@@ -537,7 +535,7 @@ final class ConversationSchedulerTests: XCTestCase {
             idleGate: gate
         )
         XCTAssertEqual(scheduler.state, .idle)
-        XCTAssertNil(scheduler.handlePressFailure(hasBackgroundCandidates: true))
+        XCTAssertNil(scheduler.handlePressFailure())
     }
 
     func testApprovalTriggeredEntersAwaitingRetirementAndReturnsOnClear() {

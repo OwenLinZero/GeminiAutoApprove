@@ -64,11 +64,14 @@ struct AttemptGate {
 
     func considerationBlockReason(_ card: CardIdentity, in conversation: Conversation) -> BlockReason? {
         guard !recent.contains(card) else { return .alreadyAttempted }
-        guard let prior = previous(in: conversation) else {
-            return unresolved.count < Self.historyLimit ? nil : .capacityReached
+        // Sidebar availability can change between scans without retiring the row.
+        if unresolved.contains(where: { key, prior in
+            key.window == conversation.window &&
+                (prior.row == card.row || prior.card == card.card || prior.button == card.button)
+        }) {
+            return .sameRowRedraw
         }
-        let distinct = prior.row != card.row && prior.card != card.card && prior.button != card.button
-        return distinct ? nil : .sameRowRedraw
+        return isAtCapacity && previous(in: conversation) == nil ? .capacityReached : nil
     }
 
     func canConsider(_ card: CardIdentity, in conversation: Conversation) -> Bool {
