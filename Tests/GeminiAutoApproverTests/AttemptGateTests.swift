@@ -16,9 +16,6 @@ final class AttemptGateTests: XCTestCase {
         gate.record(card(60_001, 60_002, 60_003), in: known)
         let redraw = card(60_001, 60_010, 60_011)
         XCTAssertFalse(gate.canConsider(redraw, in: known))
-        #if os(macOS)
-        XCTExpectFailure("Losing the sidebar ID changes the unresolved lookup key")
-        #endif
         XCTAssertFalse(gate.permits(redraw, in: conversation, previousIsRetired: false))
     }
 
@@ -152,5 +149,16 @@ final class AttemptGateTests: XCTestCase {
         XCTAssertEqual(gate.previous(in: convASame), entry)
         XCTAssertNil(gate.previous(in: convB))
         XCTAssertNil(gate.previous(in: convWithID))
+    }
+
+    func testRestoredSessionIDBlocksSharedCardOrButtonOnlyInSameWindow() {
+        var gate = AttemptGate()
+        gate.record(card(60_001, 60_002, 60_003), in: conversation)
+        let restored = Conversation(window: conversation.window, title: "Renamed", sessionID: "A")
+        let other = Conversation(window: AXUIElementCreateApplication(60_100), title: "Renamed", sessionID: "A")
+        for redraw in [card(60_010, 60_002, 60_011), card(60_010, 60_012, 60_003)] {
+            XCTAssertEqual(gate.considerationBlockReason(redraw, in: restored), .sameRowRedraw)
+            XCTAssertNil(gate.considerationBlockReason(redraw, in: other))
+        }
     }
 }

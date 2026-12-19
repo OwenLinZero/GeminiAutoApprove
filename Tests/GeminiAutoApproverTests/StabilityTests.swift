@@ -99,7 +99,7 @@ final class StabilityTests: XCTestCase {
         XCTAssertFalse(GeminiMonitor.isAcceptedSidebarPressResult(.invalidUIElement))
     }
 
-    func testShouldRunBackgroundPollRequiresEnabledLiveBackgroundIdle() {
+    func testBackgroundPollRequiresLiveBackgroundAndRecoversExpiredCooldown() {
         XCTAssertTrue(
             GeminiMonitor.shouldRunBackgroundPoll(
                 enabled: true,
@@ -132,12 +132,13 @@ final class StabilityTests: XCTestCase {
                 schedulerState: .idle
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             GeminiMonitor.shouldRunBackgroundPoll(
                 enabled: true,
                 dryRun: false,
                 isFrontmost: false,
-                schedulerState: .cooldown(until: ContinuousClock.now)
+                schedulerState: .cooldown(until: ContinuousClock.now),
+                hasSchedulerTimer: true
             )
         )
     }
@@ -148,5 +149,43 @@ final class StabilityTests: XCTestCase {
         let formatted = AppLog.formatTimestamp(date, timeZone: gmtPlus8)
         XCTAssertEqual(formatted, "2025-12-07 08:00:45")
         XCTAssertFalse(formatted.contains("Z"))
+    }
+
+    func testBackgroundPollRescuesMissingSchedulerTimer() {
+        let state = SchedulerState.switchingTo(targetID: "B", returnTo: "A", startedAt: .now)
+        for active in [true, false] {
+            XCTAssertEqual(GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true, dryRun: false, isFrontmost: false,
+                schedulerState: state, hasSchedulerTimer: active), !active)
+        }
+    }
+
+    func testCapacityIssueClearsAfterPruneOrRetirement() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let monitor = GeminiMonitor(samples: CardSampleStore(directory: dir))
+        var changes = 0
+        monitor.onStateChange = { changes += 1 }
+        var gate = AttemptGate()
+        let windows = (0..<AttemptGate.historyLimit).map { AXUIElementCreateApplication(pid_t(90_000 + $0)) }
+        for window in windows {
+            gate.record(CardIdentity(row: window, card: window, button: window),
+                        in: Conversation(window: window, title: nil))
+        }
+        for prune in [true, false] {
+            var attempts = gate
+            monitor.updateCapacityIssue(for: attempts)
+            XCTAssertEqual(monitor.issue, .gateCapacityReached)
+            if prune {
+                attempts.pruneUnresolved(keepingWindows: Set(windows.dropFirst()))
+            } else {
+                attempts.clear(in: Conversation(window: windows[0], title: nil))
+            }
+            XCTAssertEqual(attempts.unresolvedCount, 63)
+            monitor.updateCapacityIssue(for: attempts)
+            XCTAssertNil(monitor.issue)
+            monitor.updateCapacityIssue(for: attempts)
+        }
+        XCTAssertEqual(changes, 4)
     }
 }

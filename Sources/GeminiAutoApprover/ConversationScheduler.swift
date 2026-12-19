@@ -111,7 +111,6 @@ struct ConversationScheduler {
 
         if case .cooldown(let until) = state {
             if current < until {
-                guard !backgroundCandidateIDs.isEmpty else { return .none }
                 return .scheduleCheck(after: remainingSeconds(from: current, to: until))
             }
             state = .idle
@@ -168,7 +167,7 @@ struct ConversationScheduler {
                 state = .idle
                 return .logOnly("检测到用户正在操作，已中止后台等待")
             }
-            if let selectedID, selectedID != targetID, selectedID != returnTo {
+            if selectedID != targetID {
                 state = .idle
                 return .logOnly("检测到手动切换至其他会话，已中止本轮后台调度")
             }
@@ -188,7 +187,7 @@ struct ConversationScheduler {
                 state = .idle
                 return .logOnly("检测到用户正在操作，已中止后台退场等待")
             }
-            if let selectedID, selectedID != targetID, selectedID != returnTo {
+            if selectedID != targetID {
                 state = .idle
                 return .logOnly("检测到手动切换至其他会话，已中止本轮后台调度")
             }
@@ -211,16 +210,14 @@ struct ConversationScheduler {
             if selectedID == originID {
                 return enterCooldown(
                     at: current,
-                    logMessage: "已切回原会话",
-                    hasBackgroundCandidates: !backgroundCandidateIDs.isEmpty
+                    logMessage: "已切回原会话"
                 )
             }
             let deadline = startedAt + returnTimeout
             if current >= deadline {
                 return enterCooldown(
                     at: current,
-                    logMessage: "切回原会话超时，已进入冷却",
-                    hasBackgroundCandidates: !backgroundCandidateIDs.isEmpty
+                    logMessage: "切回原会话超时，已进入冷却"
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -272,7 +269,7 @@ struct ConversationScheduler {
     }
 
     @discardableResult
-    mutating func handlePressFailure(hasBackgroundCandidates: Bool = false) -> TimeInterval? {
+    mutating func handlePressFailure() -> TimeInterval? {
         let current = now()
         let cooldownUntil = current + globalCooldown
         switch state {
@@ -286,7 +283,7 @@ struct ConversationScheduler {
         case .idle, .cooldown:
             return nil
         }
-        return hasBackgroundCandidates ? remainingSeconds(from: current, to: cooldownUntil) : nil
+        return remainingSeconds(from: current, to: cooldownUntil)
     }
 
     private mutating func beginReturn(
@@ -300,15 +297,11 @@ struct ConversationScheduler {
 
     private mutating func enterCooldown(
         at current: ContinuousClock.Instant,
-        logMessage: String,
-        hasBackgroundCandidates: Bool
+        logMessage: String
     ) -> SchedulerAction {
         let cooldownUntil = current + globalCooldown
         state = .cooldown(until: cooldownUntil)
-        if hasBackgroundCandidates {
-            return .logAndScheduleCheck(logMessage, after: remainingSeconds(from: current, to: cooldownUntil))
-        }
-        return .logOnly(logMessage)
+        return .logAndScheduleCheck(logMessage, after: remainingSeconds(from: current, to: cooldownUntil))
     }
 
     private mutating func recordEmptyCardBackoff(for targetID: String, at current: ContinuousClock.Instant) -> Int {

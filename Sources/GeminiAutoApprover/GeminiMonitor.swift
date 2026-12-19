@@ -143,6 +143,23 @@ enum MonitorIssue: Equatable {
     }
 }
 
+// Driven by the health timer only after the short retry sequence finishes.
+struct ObserverRecovery {
+    private var nextAttempt: ContinuousClock.Instant?
+    private var delay = 5
+
+    mutating func shouldAttempt(at now: ContinuousClock.Instant, needed: Bool, retryPending: Bool) -> Bool {
+        guard needed else {
+            self = Self()
+            return false
+        }
+        guard !retryPending, nextAttempt.map({ now >= $0 }) ?? true else { return false }
+        nextAttempt = now + .seconds(delay)
+        delay = min(60, delay * 2)
+        return true
+    }
+}
+
 final class GeminiMonitor {
     private static let retryDelays = [1, 2, 4, 8]
     let dryRun: Bool
@@ -167,6 +184,7 @@ final class GeminiMonitor {
     private let workspace = NSWorkspace.shared
     private var workspaceTokens: [NSObjectProtocol] = []
     private var observation: Observation?
+    private var recovery = ObserverRecovery()
     private var launchRetry: DispatchWorkItem?
     private var registrationRetry: DispatchWorkItem?
     private var registrationRetryCount = 0
@@ -263,12 +281,29 @@ final class GeminiMonitor {
     private func startHealthTimer() {
         healthTimer?.invalidate()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self, self.checkAccessibilityHealth() else { return }
+            guard let self, self.enabled, self.checkAccessibilityHealth(), !self.expireIfNeeded() else { return }
+            if self.recovery.shouldAttempt(
+                at: self.clock.now,
+                needed: self.observation?.needsRegistrationRetry ?? true,
+                retryPending: self.launchRetry != nil || self.registrationRetry != nil
+            ) {
+                if let observation = self.observation {
+                    if observation.retryRegistrations() {
+                        self.scan(reason: "巡检恢复订阅")
+                        return
+                    }
+                } else {
+                    // A single probe, without starting another burst of launch retries.
+                    self.reconcile(reason: "巡检重连", launchAttempt: Self.retryDelays.count)
+                    return
+                }
+            }
             if Self.shouldRunBackgroundPoll(
                 enabled: self.enabled,
                 dryRun: self.dryRun,
                 isFrontmost: self.idleGate.isFrontmost,
-                schedulerState: self.scheduler.state
+                schedulerState: self.scheduler.state,
+                hasSchedulerTimer: self.schedulerTimer?.isValid == true
             ) {
                 self.scan(reason: "后台定时巡检")
             }
@@ -293,6 +328,7 @@ final class GeminiMonitor {
     func stop() {
         let wasEnabled = enabled
         session = nil
+        recovery = ObserverRecovery()
         gate = AttemptGate()
         expirationTask?.cancel()
         expirationTask = nil
@@ -378,7 +414,7 @@ final class GeminiMonitor {
             self?.scheduleScan($0)
         }) else {
             guard launchAttempt < Self.retryDelays.count else {
-                status("Gemini AXObserver 尚未就绪，等待下次应用激活")
+                status("Gemini AXObserver 尚未就绪，等待巡检或应用激活")
                 return
             }
             let work = DispatchWorkItem { [weak self] in
@@ -417,7 +453,7 @@ final class GeminiMonitor {
                 self.scan(reason: "订阅恢复")
             }
             if observation.needsRegistrationRetry, self.registrationRetryCount == delays.count {
-                log("Gemini PID \(observation.pid) 仍有通知未就绪，等待下次应用激活")
+                log("Gemini PID \(observation.pid) 仍有通知未就绪，等待巡检或应用激活")
             }
             self.scheduleRegistrationRetry(for: observation)
         }
@@ -471,9 +507,31 @@ final class GeminiMonitor {
         enabled: Bool,
         dryRun: Bool,
         isFrontmost: Bool,
-        schedulerState: SchedulerState
+        schedulerState: SchedulerState,
+        hasSchedulerTimer: Bool = false,
+        now: ContinuousClock.Instant = .now
     ) -> Bool {
-        enabled && !dryRun && !isFrontmost && schedulerState == .idle
+        guard enabled, !dryRun, !isFrontmost else { return false }
+        if case .cooldown(let until) = schedulerState, now >= until { return true }
+        return schedulerState == .idle || !hasSchedulerTimer
+    }
+
+    static func canProcessCurrentCard(in state: SchedulerState) -> Bool {
+        switch state {
+        case .switchingTo, .returningTo: return false
+        default: return true
+        }
+    }
+
+    func updateCapacityIssue(for attempts: AttemptGate) {
+        if attempts.isAtCapacity {
+            guard issue != .gateCapacityReached else { return }
+            issue = .gateCapacityReached
+        } else {
+            guard issue == .gateCapacityReached else { return }
+            issue = nil
+        }
+        onStateChange?()
     }
 
     func clearPressIssueIfNeeded() {
@@ -502,7 +560,9 @@ final class GeminiMonitor {
     private func scan(reason: String) {
         guard enabled, checkAccessibilityHealth(), !expireIfNeeded(), let observation else { return }
         if let windows = allWindows(of: observation.application) {
-            gate.pruneUnresolved(keepingWindows: Set(windows))
+            if gate.pruneUnresolved(keepingWindows: Set(windows)) > 0 {
+                updateCapacityIssue(for: gate)
+            }
         }
         let window = currentWindow(of: observation.application)
         let transcript = window.flatMap { matcher.transcript(in: $0) }
@@ -554,9 +614,7 @@ final class GeminiMonitor {
         if executeSchedulerAction(schedulerAction, sidebar: sidebar, reason: reason) {
             return
         }
-        if case .returningTo = scheduler.state {
-            return
-        }
+        guard Self.canProcessCurrentCard(in: scheduler.state) else { return }
 
         switch result {
         case .unavailable:
@@ -574,6 +632,7 @@ final class GeminiMonitor {
                     return
                 }
                 gate.clear(in: conversation)
+                updateCapacityIssue(for: gate)
                 clearPressIssueIfNeeded()
                 status(dryRun ? "卡片结束等待确认 · 只读观察" : "卡片结束等待确认", reason: reason)
                 if scheduler.isAwaitingRetirement(for: conversation.sessionID) {
@@ -642,10 +701,9 @@ final class GeminiMonitor {
             return false
         case .pressConversation(let sessionID, let message):
             guard !dryRun else { return false }
-            let hasBackgroundCandidates = !(sidebar?.backgroundNeedingAttention.isEmpty ?? true)
             guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
                 log("[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮调度")
-                if let retryAfter = scheduler.handlePressFailure(hasBackgroundCandidates: hasBackgroundCandidates) {
+                if let retryAfter = scheduler.handlePressFailure() {
                     scheduleSchedulerCheck(after: retryAfter)
                 }
                 return false
@@ -654,7 +712,7 @@ final class GeminiMonitor {
             let pressResult = AX.press(button)
             if !Self.isAcceptedSidebarPressResult(pressResult) {
                 log("[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮调度")
-                if let retryAfter = scheduler.handlePressFailure(hasBackgroundCandidates: hasBackgroundCandidates) {
+                if let retryAfter = scheduler.handlePressFailure() {
                     scheduleSchedulerCheck(after: retryAfter)
                 }
                 return false
@@ -676,8 +734,7 @@ final class GeminiMonitor {
             case .alreadyAttempted, .sameRowRedraw:
                 status("跳过已观察卡片或身份不明确的后续卡片", reason: reason)
             case .capacityReached:
-                issue = .gateCapacityReached
-                onStateChange?()
+                updateCapacityIssue(for: gate)
                 status("未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话", reason: reason)
             }
             if scheduler.isAwaitingCard(for: conversation.sessionID) {
