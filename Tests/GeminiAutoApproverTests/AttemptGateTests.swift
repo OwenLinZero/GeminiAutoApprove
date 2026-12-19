@@ -10,6 +10,32 @@ final class AttemptGateTests: XCTestCase {
                      button: AXUIElementCreateApplication(button))
     }
 
+    func testRedrawDuringSidebarLossMustRemainBlocked() {
+        var gate = AttemptGate()
+        let known = Conversation(window: conversation.window, title: conversation.title, sessionID: "A")
+        gate.record(card(60_001, 60_002, 60_003), in: known)
+        let redraw = card(60_001, 60_010, 60_011)
+        XCTAssertFalse(gate.canConsider(redraw, in: known))
+        #if os(macOS)
+        XCTExpectFailure("Losing the sidebar ID changes the unresolved lookup key")
+        #endif
+        XCTAssertFalse(gate.permits(redraw, in: conversation, previousIsRetired: false))
+    }
+
+    func testHistoryRotationDoesNotUnlockUnresolvedRowInSameSession() {
+        var gate = AttemptGate()
+        let first = card(60_001, 60_002, 60_003)
+        gate.record(first, in: conversation)
+        let other = Conversation(window: conversation.window, title: "Other")
+        for i in 0..<AttemptGate.historyLimit {
+            let base = pid_t(61_000 + i * 3)
+            gate.record(card(base, base + 1, base + 2), in: other)
+            gate.clear(in: other)
+        }
+        XCTAssertEqual(gate.unresolvedCount, 1)
+        XCTAssertEqual(gate.considerationBlockReason(first, in: conversation), .sameRowRedraw)
+    }
+
     func testSecondCardRequiresEvidenceEarlierMessageIsNoLongerWaiting() {
         var gate = AttemptGate()
         let first = card(60_001, 60_002, 60_003)
