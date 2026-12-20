@@ -9,6 +9,18 @@ struct CardLabels {
     let cancelID = "tab_stop_取消"
     let rejectID = "tab_stop_拒绝"
     let allowLabel = "允许"
+    let allowEnID = "tab_stop_Allow"
+    let cancelEnID = "tab_stop_Cancel"
+    let denyEnID = "tab_stop_Deny"
+    let allowEnLabel = "Allow"
+    let allowOnceID = "tab_stop_允许一次"
+    let disallowID = "tab_stop_不允许"
+    let alwaysAllowID = "tab_stop_始终允许"
+    let allowOnceLabel = "允许一次"
+    let allowOnceEnID = "tab_stop_Allow once"
+    let disallowEnID = "tab_stop_Don't allow"
+    let alwaysAllowEnID = "tab_stop_Always allow"
+    let allowOnceEnLabel = "Allow once"
     let continueID = "tab_stop_继续"
     let stopID = "tab_stop_停止"
     let continueLabel = "继续"
@@ -202,23 +214,55 @@ struct CardMatcher {
     }
 
     static func matchButtons(ids: [String?], labels: CardLabels = CardLabels()) -> ButtonMatch {
-        let hasAllowGroup = ids.contains(labels.allowID) || ids.contains(labels.cancelID) || ids.contains(labels.rejectID)
+        let hasAllowZhGroup = ids.contains(labels.allowID) || ids.contains(labels.cancelID) || ids.contains(labels.rejectID)
+        let hasAllowEnGroup = ids.contains(labels.allowEnID) || ids.contains(labels.cancelEnID) || ids.contains(labels.denyEnID)
+        let hasAllowThreeZhGroup = ids.contains(labels.allowOnceID) || ids.contains(labels.disallowID) || ids.contains(labels.alwaysAllowID)
+        let hasAllowThreeEnGroup = ids.contains(labels.allowOnceEnID) || ids.contains(labels.disallowEnID) || ids.contains(labels.alwaysAllowEnID)
         let hasContinueZhGroup = ids.contains(labels.continueID) || ids.contains(labels.stopID)
         let hasContinueEnGroup = ids.contains(labels.continueEnID) || ids.contains(labels.stopEnID)
-        let activeGroupCount = (hasAllowGroup ? 1 : 0) + (hasContinueZhGroup ? 1 : 0) + (hasContinueEnGroup ? 1 : 0)
+        let activeGroupCount = (hasAllowZhGroup ? 1 : 0)
+            + (hasAllowEnGroup ? 1 : 0)
+            + (hasAllowThreeZhGroup ? 1 : 0)
+            + (hasAllowThreeEnGroup ? 1 : 0)
+            + (hasContinueZhGroup ? 1 : 0)
+            + (hasContinueEnGroup ? 1 : 0)
         guard activeGroupCount > 0 else { return .none }
         guard activeGroupCount == 1 else { return .ambiguous }
 
-        if hasAllowGroup {
-            let firstAllow = ids.firstIndex(of: labels.allowID)
-            let dismissals = ids.compactMap { $0 }.filter { $0 == labels.cancelID || $0 == labels.rejectID }
+        if hasAllowZhGroup || hasAllowEnGroup {
+            let allowID = hasAllowEnGroup ? labels.allowEnID : labels.allowID
+            let cancelID = hasAllowEnGroup ? labels.cancelEnID : labels.cancelID
+            let rejectID = hasAllowEnGroup ? labels.denyEnID : labels.rejectID
+            let expectedLabel = hasAllowEnGroup ? labels.allowEnLabel : labels.allowLabel
+            let firstAllow = ids.firstIndex(of: allowID)
+            let dismissals = ids.compactMap { $0 }.filter { $0 == cancelID || $0 == rejectID }
             guard ids.count == 2, let firstAllow, dismissals.count == 1 else { return .ambiguous }
-            let rejects = dismissals[0] == labels.rejectID
+            let rejects = dismissals[0] == rejectID
             return .matched(
                 confirmIndex: firstAllow,
-                expectedLabel: labels.allowLabel,
+                expectedLabel: expectedLabel,
                 rejects: rejects,
                 controls: rejects ? .allowReject : .allowCancel
+            )
+        }
+
+        if hasAllowThreeZhGroup || hasAllowThreeEnGroup {
+            // Default to one-time approval so unattended mode never permanently allowlists tools.
+            let allowOnceID = hasAllowThreeEnGroup ? labels.allowOnceEnID : labels.allowOnceID
+            let disallowID = hasAllowThreeEnGroup ? labels.disallowEnID : labels.disallowID
+            let alwaysAllowID = hasAllowThreeEnGroup ? labels.alwaysAllowEnID : labels.alwaysAllowID
+            let expectedLabel = hasAllowThreeEnGroup ? labels.allowOnceEnLabel : labels.allowOnceLabel
+            let firstAllowOnce = ids.firstIndex(of: allowOnceID)
+            let disallows = ids.compactMap { $0 }.filter { $0 == disallowID }
+            let alwaysAllows = ids.compactMap { $0 }.filter { $0 == alwaysAllowID }
+            guard ids.count == 3, let firstAllowOnce, disallows.count == 1, alwaysAllows.count == 1 else {
+                return .ambiguous
+            }
+            return .matched(
+                confirmIndex: firstAllowOnce,
+                expectedLabel: expectedLabel,
+                rejects: false,
+                controls: .allowOnce
             )
         }
 
