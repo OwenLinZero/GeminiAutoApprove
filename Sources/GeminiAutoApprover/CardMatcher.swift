@@ -9,6 +9,18 @@ struct CardLabels {
     let cancelID = "tab_stop_取消"
     let rejectID = "tab_stop_拒绝"
     let allowLabel = "允许"
+    let allowEnID = "tab_stop_Allow"
+    let cancelEnID = "tab_stop_Cancel"
+    let denyEnID = "tab_stop_Deny"
+    let allowEnLabel = "Allow"
+    let allowOnceID = "tab_stop_允许一次"
+    let disallowID = "tab_stop_不允许"
+    let alwaysAllowID = "tab_stop_始终允许"
+    let allowOnceLabel = "允许一次"
+    let allowOnceEnID = "tab_stop_Allow once"
+    let disallowEnID = "tab_stop_Don't allow"
+    let alwaysAllowEnID = "tab_stop_Always allow"
+    let allowOnceEnLabel = "Allow once"
     let continueID = "tab_stop_继续"
     let stopID = "tab_stop_停止"
     let continueLabel = "继续"
@@ -40,9 +52,28 @@ struct CardContent: Equatable {
     let text: [String]
     let rejects: Bool
     let networkNotice: Bool
+    let controls: CardSample.Controls
+    let confirmID: String
+    let confirmLabel: String
+
+    init(heading: String?, text: [String], rejects: Bool, networkNotice: Bool,
+         controls: CardSample.Controls = .allowCancel,
+         confirmID: String = "tab_stop_允许",
+         confirmLabel: String = "允许") {
+        self.heading = heading
+        self.text = text
+        self.rejects = rejects
+        self.networkNotice = networkNotice
+        self.controls = controls
+        self.confirmID = confirmID
+        self.confirmLabel = confirmLabel
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rejects == rhs.rejects && lhs.networkNotice == rhs.networkNotice
+            && lhs.controls == rhs.controls
+            && lhs.confirmID.utf8.elementsEqual(rhs.confirmID.utf8)
+            && lhs.confirmLabel.utf8.elementsEqual(rhs.confirmLabel.utf8)
             && lhs.heading.map { Array($0.utf8) } == rhs.heading.map { Array($0.utf8) }
             && lhs.text.elementsEqual(rhs.text) { $0.utf8.elementsEqual($1.utf8) }
     }
@@ -202,23 +233,55 @@ struct CardMatcher {
     }
 
     static func matchButtons(ids: [String?], labels: CardLabels = CardLabels()) -> ButtonMatch {
-        let hasAllowGroup = ids.contains(labels.allowID) || ids.contains(labels.cancelID) || ids.contains(labels.rejectID)
+        let hasAllowZhGroup = ids.contains(labels.allowID) || ids.contains(labels.cancelID) || ids.contains(labels.rejectID)
+        let hasAllowEnGroup = ids.contains(labels.allowEnID) || ids.contains(labels.cancelEnID) || ids.contains(labels.denyEnID)
+        let hasAllowThreeZhGroup = ids.contains(labels.allowOnceID) || ids.contains(labels.disallowID) || ids.contains(labels.alwaysAllowID)
+        let hasAllowThreeEnGroup = ids.contains(labels.allowOnceEnID) || ids.contains(labels.disallowEnID) || ids.contains(labels.alwaysAllowEnID)
         let hasContinueZhGroup = ids.contains(labels.continueID) || ids.contains(labels.stopID)
         let hasContinueEnGroup = ids.contains(labels.continueEnID) || ids.contains(labels.stopEnID)
-        let activeGroupCount = (hasAllowGroup ? 1 : 0) + (hasContinueZhGroup ? 1 : 0) + (hasContinueEnGroup ? 1 : 0)
+        let activeGroupCount = (hasAllowZhGroup ? 1 : 0)
+            + (hasAllowEnGroup ? 1 : 0)
+            + (hasAllowThreeZhGroup ? 1 : 0)
+            + (hasAllowThreeEnGroup ? 1 : 0)
+            + (hasContinueZhGroup ? 1 : 0)
+            + (hasContinueEnGroup ? 1 : 0)
         guard activeGroupCount > 0 else { return .none }
         guard activeGroupCount == 1 else { return .ambiguous }
 
-        if hasAllowGroup {
-            let firstAllow = ids.firstIndex(of: labels.allowID)
-            let dismissals = ids.compactMap { $0 }.filter { $0 == labels.cancelID || $0 == labels.rejectID }
+        if hasAllowZhGroup || hasAllowEnGroup {
+            let allowID = hasAllowEnGroup ? labels.allowEnID : labels.allowID
+            let cancelID = hasAllowEnGroup ? labels.cancelEnID : labels.cancelID
+            let rejectID = hasAllowEnGroup ? labels.denyEnID : labels.rejectID
+            let expectedLabel = hasAllowEnGroup ? labels.allowEnLabel : labels.allowLabel
+            let firstAllow = ids.firstIndex(of: allowID)
+            let dismissals = ids.compactMap { $0 }.filter { $0 == cancelID || $0 == rejectID }
             guard ids.count == 2, let firstAllow, dismissals.count == 1 else { return .ambiguous }
-            let rejects = dismissals[0] == labels.rejectID
+            let rejects = dismissals[0] == rejectID
             return .matched(
                 confirmIndex: firstAllow,
-                expectedLabel: labels.allowLabel,
+                expectedLabel: expectedLabel,
                 rejects: rejects,
                 controls: rejects ? .allowReject : .allowCancel
+            )
+        }
+
+        if hasAllowThreeZhGroup || hasAllowThreeEnGroup {
+            // Default to one-time approval so unattended mode never permanently allowlists tools.
+            let allowOnceID = hasAllowThreeEnGroup ? labels.allowOnceEnID : labels.allowOnceID
+            let disallowID = hasAllowThreeEnGroup ? labels.disallowEnID : labels.disallowID
+            let alwaysAllowID = hasAllowThreeEnGroup ? labels.alwaysAllowEnID : labels.alwaysAllowID
+            let expectedLabel = hasAllowThreeEnGroup ? labels.allowOnceEnLabel : labels.allowOnceLabel
+            let firstAllowOnce = ids.firstIndex(of: allowOnceID)
+            let disallows = ids.compactMap { $0 }.filter { $0 == disallowID }
+            let alwaysAllows = ids.compactMap { $0 }.filter { $0 == alwaysAllowID }
+            guard ids.count == 3, let firstAllowOnce, disallows.count == 1, alwaysAllows.count == 1 else {
+                return .ambiguous
+            }
+            return .matched(
+                confirmIndex: firstAllowOnce,
+                expectedLabel: expectedLabel,
+                rejects: false,
+                controls: .allowOnce
             )
         }
 
@@ -239,7 +302,7 @@ struct CardMatcher {
     private func scan(row: AXUIElement, message: AXUIElement) -> CardScan {
         guard let nodes = AX.children(message), let waiting = waitingForInput(among: nodes) else { return .unavailable }
         guard waiting else { return .clear }
-        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, expectedLabel: String, rejects: Bool, controls: CardSample.Controls)?
+        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, confirmID: String, expectedLabel: String, rejects: Bool, controls: CardSample.Controls)?
         for (index, wrapper) in nodes.enumerated() where AX.role(wrapper) == kAXGroupRole {
             guard let groups = AX.children(wrapper, role: kAXGroupRole) else { return .unavailable }
             for group in groups {
@@ -251,14 +314,14 @@ struct CardMatcher {
                 case .ambiguous:
                     return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
                 case .matched(let confirmIndex, let expectedLabel, let rejects, let controls):
-                    guard candidate == nil else {
+                    guard candidate == nil, let confirmID = ids[confirmIndex] else {
                         return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
                     }
-                    candidate = (group, buttons[confirmIndex], index, expectedLabel, rejects, controls)
+                    candidate = (group, buttons[confirmIndex], index, confirmID, expectedLabel, rejects, controls)
                 }
             }
         }
-        guard let (card, button, wrapperIndex, expectedLabel, rejects, controls) = candidate else {
+        guard let (card, button, wrapperIndex, confirmID, expectedLabel, rejects, controls) = candidate else {
             return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
         }
         let buttonLabel = Self.confirmLabel(from: AX.text(button, kAXDescriptionAttribute))
@@ -277,7 +340,8 @@ struct CardMatcher {
         let sample = CardSample(controls: controls, heading: heading != nil,
                                 textFields: text.count, details: text.contains("Details") || text.contains("详细信息"),
                                 networkNotice: networkNotice, permission: permission)
-        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice)
+        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice,
+                                  controls: controls, confirmID: confirmID, confirmLabel: expectedLabel)
         return .pending(CardIdentity(row: row, card: card, button: button), content, permission, sample)
     }
 
