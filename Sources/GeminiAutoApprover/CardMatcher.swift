@@ -52,9 +52,28 @@ struct CardContent: Equatable {
     let text: [String]
     let rejects: Bool
     let networkNotice: Bool
+    let controls: CardSample.Controls
+    let confirmID: String
+    let confirmLabel: String
+
+    init(heading: String?, text: [String], rejects: Bool, networkNotice: Bool,
+         controls: CardSample.Controls = .allowCancel,
+         confirmID: String = "tab_stop_允许",
+         confirmLabel: String = "允许") {
+        self.heading = heading
+        self.text = text
+        self.rejects = rejects
+        self.networkNotice = networkNotice
+        self.controls = controls
+        self.confirmID = confirmID
+        self.confirmLabel = confirmLabel
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rejects == rhs.rejects && lhs.networkNotice == rhs.networkNotice
+            && lhs.controls == rhs.controls
+            && lhs.confirmID.utf8.elementsEqual(rhs.confirmID.utf8)
+            && lhs.confirmLabel.utf8.elementsEqual(rhs.confirmLabel.utf8)
             && lhs.heading.map { Array($0.utf8) } == rhs.heading.map { Array($0.utf8) }
             && lhs.text.elementsEqual(rhs.text) { $0.utf8.elementsEqual($1.utf8) }
     }
@@ -283,7 +302,7 @@ struct CardMatcher {
     private func scan(row: AXUIElement, message: AXUIElement) -> CardScan {
         guard let nodes = AX.children(message), let waiting = waitingForInput(among: nodes) else { return .unavailable }
         guard waiting else { return .clear }
-        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, expectedLabel: String, rejects: Bool, controls: CardSample.Controls)?
+        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, confirmID: String, expectedLabel: String, rejects: Bool, controls: CardSample.Controls)?
         for (index, wrapper) in nodes.enumerated() where AX.role(wrapper) == kAXGroupRole {
             guard let groups = AX.children(wrapper, role: kAXGroupRole) else { return .unavailable }
             for group in groups {
@@ -295,14 +314,14 @@ struct CardMatcher {
                 case .ambiguous:
                     return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
                 case .matched(let confirmIndex, let expectedLabel, let rejects, let controls):
-                    guard candidate == nil else {
+                    guard candidate == nil, let confirmID = ids[confirmIndex] else {
                         return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
                     }
-                    candidate = (group, buttons[confirmIndex], index, expectedLabel, rejects, controls)
+                    candidate = (group, buttons[confirmIndex], index, confirmID, expectedLabel, rejects, controls)
                 }
             }
         }
-        guard let (card, button, wrapperIndex, expectedLabel, rejects, controls) = candidate else {
+        guard let (card, button, wrapperIndex, confirmID, expectedLabel, rejects, controls) = candidate else {
             return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
         }
         let buttonLabel = Self.confirmLabel(from: AX.text(button, kAXDescriptionAttribute))
@@ -321,7 +340,8 @@ struct CardMatcher {
         let sample = CardSample(controls: controls, heading: heading != nil,
                                 textFields: text.count, details: text.contains("Details") || text.contains("详细信息"),
                                 networkNotice: networkNotice, permission: permission)
-        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice)
+        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice,
+                                  controls: controls, confirmID: confirmID, confirmLabel: expectedLabel)
         return .pending(CardIdentity(row: row, card: card, button: button), content, permission, sample)
     }
 

@@ -30,14 +30,35 @@ final class CardMatcherTests: XCTestCase {
     }
 
     func testMatchButtonsSupportsThreeButtonAllowOnceCards() {
-        XCTAssertEqual(
-            CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_允许一次", "tab_stop_始终允许"]),
-            .matched(confirmIndex: 1, expectedLabel: "允许一次", rejects: false, controls: .allowOnce)
-        )
-        XCTAssertEqual(
-            CardMatcher.matchButtons(ids: ["tab_stop_Don't allow", "tab_stop_Allow once", "tab_stop_Always allow"]),
-            .matched(confirmIndex: 1, expectedLabel: "Allow once", rejects: false, controls: .allowOnce)
-        )
+        let zhPermutations: [([String], Int)] = [
+            (["tab_stop_不允许", "tab_stop_允许一次", "tab_stop_始终允许"], 1),
+            (["tab_stop_不允许", "tab_stop_始终允许", "tab_stop_允许一次"], 2),
+            (["tab_stop_允许一次", "tab_stop_不允许", "tab_stop_始终允许"], 0),
+            (["tab_stop_允许一次", "tab_stop_始终允许", "tab_stop_不允许"], 0),
+            (["tab_stop_始终允许", "tab_stop_不允许", "tab_stop_允许一次"], 2),
+            (["tab_stop_始终允许", "tab_stop_允许一次", "tab_stop_不允许"], 1),
+        ]
+        for (ids, expectedIndex) in zhPermutations {
+            XCTAssertEqual(
+                CardMatcher.matchButtons(ids: ids),
+                .matched(confirmIndex: expectedIndex, expectedLabel: "允许一次", rejects: false, controls: .allowOnce)
+            )
+        }
+
+        let enPermutations: [([String], Int)] = [
+            (["tab_stop_Don't allow", "tab_stop_Allow once", "tab_stop_Always allow"], 1),
+            (["tab_stop_Don't allow", "tab_stop_Always allow", "tab_stop_Allow once"], 2),
+            (["tab_stop_Allow once", "tab_stop_Don't allow", "tab_stop_Always allow"], 0),
+            (["tab_stop_Allow once", "tab_stop_Always allow", "tab_stop_Don't allow"], 0),
+            (["tab_stop_Always allow", "tab_stop_Don't allow", "tab_stop_Allow once"], 2),
+            (["tab_stop_Always allow", "tab_stop_Allow once", "tab_stop_Don't allow"], 1),
+        ]
+        for (ids, expectedIndex) in enPermutations {
+            XCTAssertEqual(
+                CardMatcher.matchButtons(ids: ids),
+                .matched(confirmIndex: expectedIndex, expectedLabel: "Allow once", rejects: false, controls: .allowOnce)
+            )
+        }
     }
 
     func testMatchButtonsIgnoresUnrelatedAndRejectsAmbiguousPairs() {
@@ -58,13 +79,59 @@ final class CardMatcherTests: XCTestCase {
     func testMatchButtonsRejectsIncompleteMixedAndExtraThreeButtonCards() {
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_允许一次"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_允许一次", "tab_stop_始终允许"]), .ambiguous)
+        XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_始终允许"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_Don't allow", "tab_stop_Allow once"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_Allow once", "tab_stop_Always allow"]), .ambiguous)
+        XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_Don't allow", "tab_stop_Always allow"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_允许一次", "tab_stop_允许一次"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_Don't allow", "tab_stop_允许一次", "tab_stop_始终允许"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_Allow once", "tab_stop_Always allow"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_不允许", "tab_stop_允许一次", "tab_stop_始终允许", "extra"]), .ambiguous)
         XCTAssertEqual(CardMatcher.matchButtons(ids: ["tab_stop_Don't allow", "tab_stop_Allow once", "tab_stop_Always allow", "extra"]), .ambiguous)
+    }
+
+    func testCardContentRereadDetectsAuthorizationControlAndTargetChanges() {
+        let heading = "Gitea"
+        let text = ["Let Gemini use tool?", "Choose to let Gemini take action on this app without asking again."]
+        let allowOnceEn = CardContent(
+            heading: heading, text: text, rejects: false, networkNotice: false,
+            controls: .allowOnce, confirmID: "tab_stop_Allow once", confirmLabel: "Allow once"
+        )
+        let allowEn = CardContent(
+            heading: heading, text: text, rejects: false, networkNotice: false,
+            controls: .allowCancel, confirmID: "tab_stop_Allow", confirmLabel: "Allow"
+        )
+        let continueEn = CardContent(
+            heading: heading, text: text, rejects: false, networkNotice: false,
+            controls: .continueStop, confirmID: "tab_stop_Continue", confirmLabel: "Continue"
+        )
+        let allowOnceZh = CardContent(
+            heading: heading, text: text, rejects: false, networkNotice: false,
+            controls: .allowOnce, confirmID: "tab_stop_允许一次", confirmLabel: "允许一次"
+        )
+        let allowZh = CardContent(
+            heading: heading, text: text, rejects: false, networkNotice: false,
+            controls: .allowCancel, confirmID: "tab_stop_允许", confirmLabel: "允许"
+        )
+
+        XCTAssertNotEqual(allowOnceEn, allowEn)
+        XCTAssertNotEqual(allowOnceZh, allowZh)
+        XCTAssertNotEqual(continueEn, allowEn)
+        XCTAssertNotEqual(allowOnceEn, allowOnceZh)
+        XCTAssertEqual(
+            allowOnceEn,
+            CardContent(
+                heading: heading, text: text, rejects: false, networkNotice: false,
+                controls: .allowOnce, confirmID: "tab_stop_Allow once", confirmLabel: "Allow once"
+            )
+        )
+        XCTAssertEqual(
+            allowEn,
+            CardContent(
+                heading: heading, text: text, rejects: false, networkNotice: false,
+                controls: .allowCancel, confirmID: "tab_stop_Allow", confirmLabel: "Allow"
+            )
+        )
     }
 
     func testConfirmLabelExtractsLeadingButtonTitle() {
