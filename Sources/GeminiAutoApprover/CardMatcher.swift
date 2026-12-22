@@ -409,17 +409,47 @@ struct CardMatcher {
             }
             return true
         case .flat:
-            guard let previousIndex = rows.firstIndex(of: previous.row),
-                  rows.lastIndex(of: previous.row) == previousIndex,
+            guard let previousIndex = rows.firstIndex(of: previous.row) else {
+                // In Gemini 1.159.5 flat layout, an approved card wrapper may be removed from list children.
+                // Confirm the old card is not still present in the tail before declaring it retired.
+                if let current, current.row == previous.row { return false }
+                let tailGroups = rows.suffix(4)
+                for node in tailGroups {
+                    guard let role = AX.role(node) else { return false }
+                    guard role == kAXGroupRole else { continue }
+                    guard let children = AX.children(node) else { return false }
+                    if containsElement(previous.card, within: children, maxDepth: 2) {
+                        return false
+                    }
+                }
+                return true
+            }
+            guard rows.lastIndex(of: previous.row) == previousIndex,
                   AX.role(previous.row) == kAXGroupRole else { return false }
             if let current {
                 guard let currentIndex = rows.firstIndex(of: current.row), previousIndex < currentIndex else { return false }
             }
-            let (status, value) = readAttribute(previous.row, kAXChildrenAttribute)
-            guard status == .success, let nodes = value as? [AXUIElement], !nodes.isEmpty else { return false }
+            guard let nodes = AX.children(previous.row) else { return false }
+            // In Gemini 1.159.5 flat layout, the approved AXGroup(AXHostingView) clears to 0 children.
+            if nodes.isEmpty { return true }
             guard waitingForInput(among: nodes) == false else { return false }
             return !containsElement(previous.card, within: nodes, maxDepth: 2)
         }
+    }
+
+    static func evaluateFlatRowRetirement(
+        rowPresent: Bool,
+        rowChildCount: Int?,
+        waitingForInput: Bool?,
+        containsPreviousCard: Bool?
+    ) -> Bool {
+        if !rowPresent {
+            return containsPreviousCard == false
+        }
+        guard let rowChildCount else { return false }
+        if rowChildCount == 0 { return true }
+        guard waitingForInput == false, containsPreviousCard == false else { return false }
+        return true
     }
 
     private func containsElement(_ target: AXUIElement, within nodes: [AXUIElement], maxDepth: Int) -> Bool {

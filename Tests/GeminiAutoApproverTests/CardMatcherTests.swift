@@ -561,4 +561,35 @@ final class CardMatcherTests: XCTestCase {
         XCTAssertEqual(table.layout, .table)
         XCTAssertEqual(flat.layout, .flat)
     }
+
+    func testEvaluateFlatRowRetirement() {
+        // Empty wrapper after approval (observed in Gemini 1.159.5) counts as retired.
+        XCTAssertTrue(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: true, rowChildCount: 0, waitingForInput: nil, containsPreviousCard: nil
+        ))
+        // Wrapper removed and old card absent from tail counts as retired.
+        XCTAssertTrue(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: false, rowChildCount: nil, waitingForInput: nil, containsPreviousCard: false
+        ))
+        // Wrapper removed but old card still found or unreadable stays unretired (fail-closed).
+        XCTAssertFalse(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: false, rowChildCount: nil, waitingForInput: nil, containsPreviousCard: true
+        ))
+        XCTAssertFalse(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: false, rowChildCount: nil, waitingForInput: nil, containsPreviousCard: nil
+        ))
+        // Present non-empty wrapper must have waiting=false and card absent.
+        XCTAssertTrue(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: true, rowChildCount: 2, waitingForInput: false, containsPreviousCard: false
+        ))
+        XCTAssertFalse(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: true, rowChildCount: 2, waitingForInput: true, containsPreviousCard: false
+        ))
+        XCTAssertFalse(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: true, rowChildCount: 2, waitingForInput: false, containsPreviousCard: true
+        ))
+        XCTAssertFalse(CardMatcher.evaluateFlatRowRetirement(
+            rowPresent: true, rowChildCount: nil, waitingForInput: false, containsPreviousCard: false
+        ))
+    }
 }
