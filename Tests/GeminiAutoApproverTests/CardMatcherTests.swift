@@ -511,4 +511,54 @@ final class CardMatcherTests: XCTestCase {
         XCTAssertFalse(encoded.contains(heading))
         XCTAssertFalse(encoded.contains("https://"))
     }
+
+    func testFlatTranscriptPaneSelectionAndAmbiguity() {
+        // Matches transcript AXScrollArea (index 1) while skipping composer AXScrollArea (contains AXTextArea).
+        XCTAssertEqual(
+            CardMatcher.isFlatTranscriptPane(
+                anchorIDs: ["chat.turnNavigationScrubber", "tab_stop_model_selector", "stop_button"],
+                scrollAreaChildRoles: [
+                    [kAXTextAreaRole],
+                    [kAXGroupRole, kAXScrollBarRole],
+                ]
+            ),
+            1
+        )
+        // Requires a known chat-pane anchor to avoid matching sidebar or unrelated panes.
+        XCTAssertNil(
+            CardMatcher.isFlatTranscriptPane(
+                anchorIDs: [nil, "unrelated_id"],
+                scrollAreaChildRoles: [
+                    [kAXGroupRole, kAXScrollBarRole],
+                ]
+            )
+        )
+        // Rejects ambiguous panes with two candidate non-composer AXScrollAreas.
+        XCTAssertNil(
+            CardMatcher.isFlatTranscriptPane(
+                anchorIDs: ["tab_stop_model_selector"],
+                scrollAreaChildRoles: [
+                    [kAXGroupRole, kAXScrollBarRole],
+                    [kAXGroupRole, kAXScrollBarRole],
+                ]
+            )
+        )
+        // Rejects an AXScrollArea with multiple AXGroup children.
+        XCTAssertNil(
+            CardMatcher.isFlatTranscriptPane(
+                anchorIDs: ["chat.turnNavigationScrubber"],
+                scrollAreaChildRoles: [
+                    [kAXGroupRole, kAXGroupRole, kAXScrollBarRole],
+                ]
+            )
+        )
+    }
+
+    func testTranscriptDefaultsToTableLayout() {
+        let app = AXUIElementCreateSystemWide()
+        let table = Transcript(scrollArea: app, list: app)
+        let flat = Transcript(scrollArea: app, list: app, layout: .flat)
+        XCTAssertEqual(table.layout, .table)
+        XCTAssertEqual(flat.layout, .flat)
+    }
 }
