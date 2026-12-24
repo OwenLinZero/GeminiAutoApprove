@@ -592,4 +592,19 @@ final class CardMatcherTests: XCTestCase {
             rowPresent: true, rowChildCount: nil, waitingForInput: false, containsPreviousCard: false
         ))
     }
+
+    func testEvaluateTableRowRemovedRetirement() {
+        XCTAssertTrue(CardMatcher.evaluateTableRowRemovedRetirement(
+            sameAsCurrentRow: false, containsPreviousCardInTail: false
+        ))
+        XCTAssertFalse(CardMatcher.evaluateTableRowRemovedRetirement(
+            sameAsCurrentRow: true, containsPreviousCardInTail: false
+        ))
+        XCTAssertFalse(CardMatcher.evaluateTableRowRemovedRetirement(
+            sameAsCurrentRow: false, containsPreviousCardInTail: true
+        ))
+        XCTAssertFalse(CardMatcher.evaluateTableRowRemovedRetirement(
+            sameAsCurrentRow: false, containsPreviousCardInTail: nil
+        ))
+    }
 }

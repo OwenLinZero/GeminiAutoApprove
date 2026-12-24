@@ -387,8 +387,27 @@ struct CardMatcher {
         guard let rows = AX.children(transcript.list) else { return false }
         switch transcript.layout {
         case .table:
-            guard let previousIndex = rows.firstIndex(of: previous.row),
-                  rows.lastIndex(of: previous.row) == previousIndex,
+            guard let previousIndex = rows.firstIndex(of: previous.row) else {
+                // When Gemini switches conversations or rebuilds table rows, the old AXRow handle
+                // may disappear from `rows`. Fail closed if `previous.card` still exists in tail rows
+                // or if any AX read fails.
+                if let current, current.row == previous.row { return false }
+                let tailRows = rows.suffix(4)
+                for row in tailRows {
+                    guard let role = AX.role(row) else { return false }
+                    guard role == kAXRowRole else { continue }
+                    guard let cells = AX.children(row, role: kAXCellRole),
+                          let groups = descendants(cells, role: kAXGroupRole) else { return false }
+                    for message in groups {
+                        guard let nodes = AX.children(message) else { return false }
+                        if containsElement(previous.card, within: nodes, maxDepth: 2) {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            guard rows.lastIndex(of: previous.row) == previousIndex,
                   AX.role(previous.row) == kAXRowRole,
                   let cells = AX.children(previous.row, role: kAXCellRole), cells.count == 1,
                   let groups = descendants(cells, role: kAXGroupRole), groups.count == 1,
@@ -450,6 +469,14 @@ struct CardMatcher {
         if rowChildCount == 0 { return true }
         guard waitingForInput == false, containsPreviousCard == false else { return false }
         return true
+    }
+
+    static func evaluateTableRowRemovedRetirement(
+        sameAsCurrentRow: Bool,
+        containsPreviousCardInTail: Bool?
+    ) -> Bool {
+        guard !sameAsCurrentRow else { return false }
+        return containsPreviousCardInTail == false
     }
 
     private func containsElement(_ target: AXUIElement, within nodes: [AXUIElement], maxDepth: Int) -> Bool {
