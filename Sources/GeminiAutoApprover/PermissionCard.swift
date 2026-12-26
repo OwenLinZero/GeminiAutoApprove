@@ -1,5 +1,64 @@
+import CryptoKit
 import Foundation
 import CoreFoundation
+
+enum RequestIdentityKind: Equatable {
+    case terminalCommand
+    case structuredTool
+    case displayJSONTool
+    case displayTextTool
+}
+
+enum VerifiedRequestIdentity: Equatable {
+    case terminalCommand(String)
+    case structuredTool(server: String, tool: String, canonicalArguments: Data)
+    case displayJSONTool(tool: String, canonicalArguments: Data)
+    case displayTextTool(tool: String, parameterPayload: Data)
+
+    var kind: RequestIdentityKind {
+        switch self {
+        case .terminalCommand: return .terminalCommand
+        case .structuredTool: return .structuredTool
+        case .displayJSONTool: return .displayJSONTool
+        case .displayTextTool: return .displayTextTool
+        }
+    }
+
+    var sha256Digest: Data {
+        var hasher = SHA256()
+        func feedByte(_ byte: UInt8) {
+            var b = byte
+            withUnsafeBytes(of: &b) { hasher.update(bufferPointer: $0) }
+        }
+        func feedData(_ data: Data) {
+            var length = UInt64(data.count).littleEndian
+            withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: data)
+        }
+        func feedString(_ string: String) {
+            feedData(Data(string.utf8))
+        }
+        switch self {
+        case .terminalCommand(let command):
+            feedByte(1)
+            feedString(command)
+        case .structuredTool(let server, let tool, let canonicalArguments):
+            feedByte(2)
+            feedString(server.lowercased())
+            feedString(tool)
+            feedData(canonicalArguments)
+        case .displayJSONTool(let tool, let canonicalArguments):
+            feedByte(3)
+            feedString(tool)
+            feedData(canonicalArguments)
+        case .displayTextTool(let tool, let parameterPayload):
+            feedByte(4)
+            feedString(tool)
+            feedData(parameterPayload)
+        }
+        return Data(hasher.finalize())
+    }
+}
 
 enum PermissionCategory: String, CaseIterable, Codable {
     case mcp
@@ -59,8 +118,9 @@ struct PermissionCard: Equatable {
 
     static func classify(heading: String?, text: [String], networkNotice: Bool = false) -> Self {
         if heading == "运行命令" {
+            let hasDetailsMarker = text.contains("Details") || text.contains("详细信息")
             let commandLabels = text.indices.filter { text[$0] == "命令" }
-            if commandLabels.count == 1, commandLabels[0] > 0, commandLabels[0] + 2 < text.count,
+            if !hasDetailsMarker, commandLabels.count == 1, commandLabels[0] > 0, commandLabels[0] + 2 < text.count,
                !text[commandLabels[0] + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return Self(category: networkNotice ? .terminalNetwork : nil, provider: nil, operation: nil,
                             parameters: .commandText, evidence: networkNotice ? .cardText : .unresolved)
@@ -101,7 +161,8 @@ struct PermissionCard: Equatable {
         let network = details["RequiresNetworkAccess"] as? NSNumber
         let hasTerminalEvidence = details["CommandLine"] != nil || details["RequiresNetworkAccess"] != nil
         if hasTerminalEvidence {
-            guard details["ServerName"] == nil, details["ToolName"] == nil, let command, !command.isEmpty,
+            guard details["ServerName"] == nil, details["ToolName"] == nil,
+                  let command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let network, CFGetTypeID(network) == CFBooleanGetTypeID() else { return unresolved(details) }
             let category: PermissionCategory = network.boolValue ? .terminalNetwork : .terminalLocal
             return Self(category: category, provider: nil, operation: nil, parameters: .object, evidence: .details)
@@ -111,13 +172,95 @@ struct PermissionCard: Equatable {
             return Self(category: .externalChange, provider: provider, operation: tool,
                         parameters: Parameters(arguments), evidence: .details)
         }
-        if let server, !server.isEmpty, let tool, !tool.isEmpty, let arguments {
+        if let server, !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let tool, !tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let arguments {
             let provider = mcpProvider(for: server)
             let operation = provider.flatMap { mcpTools[$0]?.first(where: { $0 == tool }) }
             return Self(category: .mcp, provider: provider, operation: operation,
                         parameters: Parameters(arguments), evidence: .details)
         }
         return nil
+    }
+
+    static func extractDetailsIdentity(
+        heading: String?,
+        prompt: String?,
+        rawPayload: String,
+        allowsPlainDetailText: Bool
+    ) -> VerifiedRequestIdentity? {
+        let displayTool = heading.flatMap { title in prompt.flatMap { displayedTool(heading: title, prompt: $0) } }
+        let knownDisplayTool = displayTool.flatMap { tool -> String? in
+            guard tool != "execute", tool != "search",
+                  mcpTools.values.filter({ $0.contains(tool) }).count == 1 else { return nil }
+            return tool
+        }
+        if let details = object(from: rawPayload) {
+            let hasTerminalEvidence = details["CommandLine"] != nil || details["RequiresNetworkAccess"] != nil
+            if hasTerminalEvidence {
+                guard knownDisplayTool == nil,
+                      details["ServerName"] == nil,
+                      details["ToolName"] == nil,
+                      let command = details["CommandLine"] as? String,
+                      !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let network = details["RequiresNetworkAccess"] as? NSNumber,
+                      CFGetTypeID(network) == CFBooleanGetTypeID() else {
+                    return nil
+                }
+                return .terminalCommand(command)
+            }
+            if let tool = details["ToolName"] as? String, externalTools[tool] != nil {
+                guard knownDisplayTool == nil,
+                      details["ServerName"] == nil,
+                      let arguments = details["Arguments"] as? [String: Any],
+                      let canonical = canonicalJSON(arguments) else {
+                    return nil
+                }
+                return .structuredTool(server: "", tool: tool, canonicalArguments: canonical)
+            }
+            if let server = details["ServerName"] as? String,
+               !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let tool = details["ToolName"] as? String,
+               !tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let arguments = details["Arguments"] as? [String: Any] {
+                let provider = mcpProvider(for: server)
+                let operation = provider.flatMap { mcpTools[$0]?.first(where: { $0 == tool }) }
+                if let knownDisplayTool, operation != nil, operation != knownDisplayTool {
+                    return nil
+                }
+                guard let canonical = canonicalJSON(arguments) else { return nil }
+                return .structuredTool(server: server, tool: tool, canonicalArguments: canonical)
+            }
+            if let knownDisplayTool, let canonical = canonicalJSON(details) {
+                return .displayJSONTool(tool: knownDisplayTool, canonicalArguments: canonical)
+            }
+            return nil
+        }
+        if allowsPlainDetailText,
+           let knownDisplayTool,
+           !rawPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .displayTextTool(tool: knownDisplayTool, parameterPayload: Data(rawPayload.utf8))
+        }
+        return nil
+    }
+
+    static func hasInvalidTerminalDetails(in rawPayload: String) -> Bool {
+        guard let details = object(from: rawPayload) else { return false }
+        guard details["CommandLine"] != nil || details["RequiresNetworkAccess"] != nil else { return false }
+        guard details["ServerName"] == nil,
+              details["ToolName"] == nil,
+              let command = details["CommandLine"] as? String,
+              !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let network = details["RequiresNetworkAccess"] as? NSNumber,
+              CFGetTypeID(network) == CFBooleanGetTypeID() else {
+            return true
+        }
+        return false
+    }
+
+    private static func canonicalJSON(_ object: [String: Any]) -> Data? {
+        guard JSONSerialization.isValidJSONObject(object) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
     private static func unresolved(_ object: [String: Any]) -> Self {

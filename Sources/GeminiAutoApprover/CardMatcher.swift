@@ -1,4 +1,5 @@
 import ApplicationServices
+import CryptoKit
 import Foundation
 import GeminiAccessibility
 
@@ -110,51 +111,180 @@ enum ButtonGroupResolution<Button: Equatable>: Equatable {
     )
 }
 
-struct Transcript {
+struct Transcript: Equatable {
+    enum Layout: Equatable {
+        case table
+        case flat
+    }
+
     let scrollArea: AXUIElement
     let list: AXUIElement
+    let layout: Layout
+
+    init(scrollArea: AXUIElement, list: AXUIElement, layout: Layout = .table) {
+        self.scrollArea = scrollArea
+        self.list = list
+        self.layout = layout
+    }
 }
 
 struct CardIdentity: Equatable {
     let row: AXUIElement
     let card: AXUIElement
     let button: AXUIElement
+    let requestKind: RequestIdentityKind?
+    let requestDigest: Data?
+
+    init(
+        row: AXUIElement,
+        card: AXUIElement,
+        button: AXUIElement,
+        requestKind: RequestIdentityKind? = nil,
+        requestDigest: Data? = nil
+    ) {
+        self.row = row
+        self.card = card
+        self.button = button
+        self.requestKind = requestKind
+        self.requestDigest = requestDigest
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.card == rhs.card && lhs.button == rhs.button
+    }
+
+    /// Returns true ONLY when both identities come from the same comparable representation
+    /// and their verified request digests differ. Cross-kind differences (e.g. structured
+    /// ServerName+ToolName+Arguments vs display-only Arguments) cannot reliably prove a distinct request.
+    func isConfirmedDistinctRequest(from other: Self) -> Bool {
+        guard let kind = requestKind,
+              let otherKind = other.requestKind,
+              kind == otherKind,
+              let digest = requestDigest,
+              let otherDigest = other.requestDigest else {
+            return false
+        }
+        return digest != otherDigest
+    }
 }
 
 // Kept only for the two scans, never stored in the observation history or log.
 struct CardContent: Equatable {
+    enum TextSegment: Equatable {
+        case direct(String)
+        case nested(String)
+
+        var value: String {
+            switch self {
+            case .direct(let text), .nested(let text): return text
+            }
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case (.direct(let l), .direct(let r)), (.nested(let l), .nested(let r)):
+                return l.utf8.elementsEqual(r.utf8)
+            default:
+                return false
+            }
+        }
+    }
+
+    enum BodyBlock: Equatable {
+        case directText(String, hasLink: Bool = false)
+        case directTextArea(String)
+        case groupText([String])
+        case scrollArea([String])
+
+        var texts: [String] {
+            switch self {
+            case .directText(let value, _), .directTextArea(let value):
+                return [value]
+            case .groupText(let values), .scrollArea(let values):
+                return values
+            }
+        }
+
+        var segments: [TextSegment] {
+            switch self {
+            case .directText(let value, _):
+                return [.direct(value)]
+            case .directTextArea(let value):
+                return [.nested(value)]
+            case .groupText(let values), .scrollArea(let values):
+                return values.map(TextSegment.nested)
+            }
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case (.directText(let l, let lLink), .directText(let r, let rLink)):
+                return lLink == rLink && l.utf8.elementsEqual(r.utf8)
+            case (.directTextArea(let l), .directTextArea(let r)):
+                return l.utf8.elementsEqual(r.utf8)
+            case (.groupText(let l), .groupText(let r)),
+                 (.scrollArea(let l), .scrollArea(let r)):
+                return l.elementsEqual(r) { $0.utf8.elementsEqual($1.utf8) }
+            default:
+                return false
+            }
+        }
+    }
+
     let heading: String?
     let text: [String]
+    let nestedText: [String]
+    let segments: [TextSegment]
+    let blocks: [BodyBlock]
     let rejects: Bool
     let networkNotice: Bool
     let controls: CardSample.Controls
     let confirmID: String
     let confirmLabel: String
     let detailPrompt: String?
+    let permission: PermissionCard?
 
-    init(heading: String?, text: [String], rejects: Bool, networkNotice: Bool,
+    init(heading: String?, text: [String], nestedText: [String] = [],
+         segments: [TextSegment]? = nil, blocks: [BodyBlock]? = nil,
+         rejects: Bool, networkNotice: Bool,
          controls: CardSample.Controls = .allowCancel,
          confirmID: String = "tab_stop_允许",
          confirmLabel: String = "允许",
-         detailPrompt: String? = nil) {
+         detailPrompt: String? = nil,
+         permission: PermissionCard? = nil) {
+        let resolvedSegments = segments
+            ?? blocks?.flatMap(\.segments)
+            ?? (text.map(TextSegment.direct) + nestedText.map(TextSegment.nested))
+        let resolvedBlocks = blocks ?? resolvedSegments.map { segment in
+            switch segment {
+            case .direct(let value): return .directText(value)
+            case .nested(let value): return .scrollArea([value])
+            }
+        }
         self.heading = heading
         self.text = text
+        self.nestedText = nestedText
+        self.segments = resolvedSegments
+        self.blocks = resolvedBlocks
         self.rejects = rejects
         self.networkNotice = networkNotice
         self.controls = controls
         self.confirmID = confirmID
         self.confirmLabel = confirmLabel
         self.detailPrompt = detailPrompt
+        self.permission = permission
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rejects == rhs.rejects && lhs.networkNotice == rhs.networkNotice
             && lhs.controls == rhs.controls
+            && lhs.permission == rhs.permission
             && lhs.confirmID.utf8.elementsEqual(rhs.confirmID.utf8)
             && lhs.confirmLabel.utf8.elementsEqual(rhs.confirmLabel.utf8)
             && lhs.heading.map { Array($0.utf8) } == rhs.heading.map { Array($0.utf8) }
             && lhs.detailPrompt.map { Array($0.utf8) } == rhs.detailPrompt.map { Array($0.utf8) }
-            && lhs.text.elementsEqual(rhs.text) { $0.utf8.elementsEqual($1.utf8) }
+            && lhs.segments == rhs.segments
+            && lhs.blocks == rhs.blocks
     }
 }
 
@@ -165,19 +295,25 @@ enum CardScan {
     case pending(CardIdentity, CardContent, PermissionCard, CardSample)
 }
 
-enum AX {
-    static func textRead(_ node: AXUIElement, _ key: String) -> AXTextRead {
+struct AXReader {
+    let readAttribute: (AXUIElement, String) -> (AXError, CFTypeRef?)
+
+    init(readAttribute: @escaping (AXUIElement, String) -> (AXError, CFTypeRef?) = GeminiAccessibility.readAttribute) {
+        self.readAttribute = readAttribute
+    }
+
+    func textRead(_ node: AXUIElement, _ key: String) -> AXTextRead {
         let (status, value) = readAttribute(node, key)
         return AXTextRead(status: status, value: value)
     }
 
-    static func text(_ node: AXUIElement, _ key: String) -> String? {
+    func text(_ node: AXUIElement, _ key: String) -> String? {
         textRead(node, key).stringValue
     }
 
-    static func role(_ node: AXUIElement) -> String? { text(node, kAXRoleAttribute) }
+    func role(_ node: AXUIElement) -> String? { text(node, kAXRoleAttribute) }
 
-    static func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
+    func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
         let (status, rawValue) = readAttribute(node, key)
         guard status == .success, let rawValue, CFGetTypeID(rawValue) == AXUIElementGetTypeID() else {
             return nil
@@ -185,7 +321,7 @@ enum AX {
         return (rawValue as! AXUIElement)
     }
 
-    static func children(_ node: AXUIElement) -> [AXUIElement]? {
+    func children(_ node: AXUIElement) -> [AXUIElement]? {
         let (status, value) = readAttribute(node, kAXChildrenAttribute)
         switch status {
         case .success: return value as? [AXUIElement]
@@ -194,7 +330,13 @@ enum AX {
         }
     }
 
-    static func children(_ node: AXUIElement, role expected: String) -> [AXUIElement]? {
+    func strictChildren(_ node: AXUIElement) -> [AXUIElement]? {
+        let (status, value) = readAttribute(node, kAXChildrenAttribute)
+        guard status == .success else { return nil }
+        return value as? [AXUIElement]
+    }
+
+    func children(_ node: AXUIElement, role expected: String) -> [AXUIElement]? {
         guard let children = children(node) else { return nil }
         var result: [AXUIElement] = []
         for child in children {
@@ -202,6 +344,24 @@ enum AX {
             if role == expected { result.append(child) }
         }
         return result
+    }
+}
+
+enum AX {
+    private static let live = AXReader()
+
+    static func textRead(_ node: AXUIElement, _ key: String) -> AXTextRead { live.textRead(node, key) }
+
+    static func text(_ node: AXUIElement, _ key: String) -> String? { live.text(node, key) }
+
+    static func role(_ node: AXUIElement) -> String? { live.role(node) }
+
+    static func element(_ node: AXUIElement, _ key: String) -> AXUIElement? { live.element(node, key) }
+
+    static func children(_ node: AXUIElement) -> [AXUIElement]? { live.children(node) }
+
+    static func children(_ node: AXUIElement, role expected: String) -> [AXUIElement]? {
+        live.children(node, role: expected)
     }
 
     static func canPress(_ button: AXUIElement) -> Bool {
@@ -219,30 +379,129 @@ enum AX {
 }
 
 struct CardMatcher {
+    private static let leafRoles: Set<String> = [
+        kAXStaticTextRole,
+        kAXButtonRole,
+        kAXHeadingRole,
+        "AXLink",
+        kAXScrollBarRole,
+        kAXImageRole,
+        kAXTextAreaRole,
+        kAXTextFieldRole,
+        kAXCheckBoxRole,
+        kAXRadioButtonRole,
+        kAXPopUpButtonRole,
+        kAXSplitterRole,
+    ]
+
+    private enum RetirementSubtreeState {
+        case activeOrMounted
+        case unknown
+        case semanticallyEmpty
+        case completedContent
+    }
+
+    private struct MatchedButtonCandidate {
+        let card: AXUIElement
+        let button: AXUIElement
+        let wrapperIndex: Int
+        let confirmID: String
+        let expectedLabel: String
+        let rejects: Bool
+        let controls: CardSample.Controls
+        let detailPrompt: String?
+    }
+
+    private enum ButtonSearchResult {
+        case ok(MatchedButtonCandidate?)
+        case unavailable
+        case ambiguous
+    }
+
+    private enum CardBodyRead {
+        case ok([CardContent.BodyBlock])
+        case unavailable
+        case ambiguous
+    }
+
     let labels = CardLabels()
+    private let ax: AXReader
+
+    init(readAttribute: @escaping (AXUIElement, String) -> (AXError, CFTypeRef?) = GeminiAccessibility.readAttribute) {
+        self.ax = AXReader(readAttribute: readAttribute)
+    }
 
     func transcript(in window: AXUIElement) -> Transcript? {
         guard let panes = panes(in: window) else { return nil }
-        var result: Transcript?
+        var tableResult: Transcript?
+        var tableCount = 0
         for pane in panes {
-            guard let scrolls = AX.children(pane, role: kAXScrollAreaRole) else { return nil }
+            guard let scrolls = ax.children(pane, role: kAXScrollAreaRole) else { return nil }
             for scroll in scrolls {
-                guard let groups = AX.children(scroll, role: kAXGroupRole) else { return nil }
+                guard let groups = ax.children(scroll, role: kAXGroupRole) else { return nil }
                 for list in groups {
-                    guard let columns = AX.children(list, role: kAXColumnRole) else { return nil }
+                    guard let columns = ax.children(list, role: kAXColumnRole) else { return nil }
                     guard columns.contains(where: {
-                        AX.text($0, kAXIdentifierAttribute) == labels.messageColumn
+                        ax.text($0, kAXIdentifierAttribute) == labels.messageColumn
                     }) else { continue }
-                    guard result == nil else { return nil }
-                    result = Transcript(scrollArea: scroll, list: list)
+                    tableCount += 1
+                    tableResult = Transcript(scrollArea: scroll, list: list, layout: .table)
                 }
             }
         }
-        return result
+        if tableCount > 0 {
+            return tableCount == 1 ? tableResult : nil
+        }
+        return flatTranscript(in: panes)
+    }
+
+    private func flatTranscript(in panes: [AXUIElement]) -> Transcript? {
+        var flatResult: Transcript?
+        for pane in panes {
+            guard let scrolls = ax.children(pane, role: kAXScrollAreaRole) else { return nil }
+            var hasComposer = false
+            var hasOutline = false
+            var paneCandidates: [Transcript] = []
+            for scroll in scrolls {
+                guard let children = ax.children(scroll) else { return nil }
+                var groups: [AXUIElement] = []
+                var isComposer = false
+                var isOutline = false
+                var hasNonTranscriptChild = false
+                for child in children {
+                    guard let role = ax.role(child) else { return nil }
+                    switch role {
+                    case kAXTextAreaRole:
+                        isComposer = true
+                    case kAXOutlineRole:
+                        isOutline = true
+                    case kAXGroupRole:
+                        groups.append(child)
+                    case kAXScrollBarRole:
+                        break
+                    default:
+                        hasNonTranscriptChild = true
+                    }
+                }
+                if isComposer { hasComposer = true }
+                if isOutline { hasOutline = true }
+                guard !isComposer, !isOutline, !hasNonTranscriptChild,
+                      groups.count == 1, let list = groups.first else { continue }
+                guard let columns = ax.children(list, role: kAXColumnRole) else { return nil }
+                guard columns.isEmpty else { continue }
+                paneCandidates.append(Transcript(scrollArea: scroll, list: list, layout: .flat))
+            }
+            guard hasComposer, !hasOutline else { continue }
+            for candidate in paneCandidates {
+                guard flatResult == nil else { return nil }
+                flatResult = candidate
+            }
+        }
+        return flatResult
     }
 
     private func panes(in window: AXUIElement) -> [AXUIElement]? {
-        guard let hosting = AX.children(window, role: kAXGroupRole),
+        guard let hosting = ax.children(window, role: kAXGroupRole),
               let splits = descendants(hosting, role: kAXSplitGroupRole) else { return nil }
         return descendants(splits, role: kAXGroupRole)
     }
@@ -250,59 +509,163 @@ struct CardMatcher {
     private func descendants(_ roots: [AXUIElement], role: String) -> [AXUIElement]? {
         var result: [AXUIElement] = []
         for root in roots {
-            guard let children = AX.children(root, role: role) else { return nil }
+            guard let children = ax.children(root, role: role) else { return nil }
             result.append(contentsOf: children)
         }
         return result
     }
 
     func scan(_ transcript: Transcript) -> CardScan {
-        guard let children = AX.children(transcript.list) else { return .unavailable }
+        switch transcript.layout {
+        case .table:
+            return scanTable(transcript)
+        case .flat:
+            return scanFlat(transcript)
+        }
+    }
+
+    private func scanTable(_ transcript: Transcript) -> CardScan {
+        guard let children = ax.children(transcript.list) else { return .unavailable }
         for row in children.reversed() {
-            guard let role = AX.role(row) else { return .unavailable }
+            guard let role = ax.role(row) else { return .unavailable }
             guard role == kAXRowRole else { continue }
-            guard let cells = AX.children(row, role: kAXCellRole),
+            guard let cells = ax.children(row, role: kAXCellRole),
                   let groups = descendants(cells, role: kAXGroupRole) else { return .unavailable }
             guard !groups.isEmpty else { continue }
             guard cells.count == 1, groups.count == 1, let message = groups.first else {
                 return .manual("尾部消息结构有歧义")
             }
-            return scan(row: row, message: message)
+            return scan(row: row, message: message, layout: .table, flatContext: nil)
+        }
+        return .unavailable
+    }
+
+    private func scanFlat(_ transcript: Transcript) -> CardScan {
+        guard let children = ax.strictChildren(transcript.list), !children.isEmpty else { return .unavailable }
+        for index in children.indices.reversed() {
+            let node = children[index]
+            guard let role = ax.role(node) else { return .unavailable }
+            if role == kAXGroupRole {
+                guard let groupChildren = ax.strictChildren(node) else { return .unavailable }
+                if groupChildren.isEmpty { continue }
+                return scan(row: node, message: node, layout: .flat, flatContext: (children, index))
+            }
+            if role == kAXStaticTextRole {
+                guard let text = ax.text(node, kAXValueAttribute) else { return .unavailable }
+                if text == labels.waiting {
+                    return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
+                }
+            }
+            return .clear
         }
         return .unavailable
     }
 
     func previousRowIsRetired(_ previous: CardIdentity, before current: CardIdentity? = nil, in transcript: Transcript) -> Bool {
-        guard let rows = AX.children(transcript.list),
+        guard let rows = ax.strictChildren(transcript.list),
               let previousIndex = rows.firstIndex(of: previous.row),
-              rows.lastIndex(of: previous.row) == previousIndex,
-              AX.role(previous.row) == kAXRowRole,
-              let cells = AX.children(previous.row, role: kAXCellRole), cells.count == 1,
-              let groups = descendants(cells, role: kAXGroupRole), groups.count == 1,
-              let message = groups.first else { return false }
+              rows.lastIndex(of: previous.row) == previousIndex else { return false }
         if let current {
-            guard let currentIndex = rows.firstIndex(of: current.row), previousIndex < currentIndex else { return false }
+            guard let currentIndex = rows.firstIndex(of: current.row),
+                  rows.lastIndex(of: current.row) == currentIndex,
+                  previousIndex < currentIndex else { return false }
         }
-        let (status, value) = readAttribute(message, kAXChildrenAttribute)
-        guard status == .success, let nodes = value as? [AXUIElement], !nodes.isEmpty else { return false }
-        guard waitingForInput(among: nodes) == false else { return false }
-        for wrapper in nodes {
-            guard let role = AX.role(wrapper) else { return false }
-            if role == kAXGroupRole {
-                let (status, children) = readAttribute(wrapper, kAXChildrenAttribute)
-                guard status == .success, let children = children as? [AXUIElement],
-                      !children.contains(previous.card) else { return false }
+        let message: AXUIElement
+        switch transcript.layout {
+        case .table:
+            guard ax.role(previous.row) == kAXRowRole,
+                  let cells = ax.children(previous.row, role: kAXCellRole), cells.count == 1,
+                  let groups = descendants(cells, role: kAXGroupRole), groups.count == 1,
+                  let resolvedMessage = groups.first else { return false }
+            message = resolvedMessage
+        case .flat:
+            guard ax.role(previous.row) == kAXGroupRole else { return false }
+            message = previous.row
+        }
+        switch inspectRetirementSubtree(in: message, previous: previous) {
+        case .activeOrMounted, .unknown:
+            return false
+        case .completedContent:
+            return true
+        case .semanticallyEmpty:
+            guard transcript.layout == .flat, let current else { return false }
+            return previous.isConfirmedDistinctRequest(from: current)
+        }
+    }
+
+    private func inspectRetirementSubtree(
+        in message: AXUIElement,
+        previous: CardIdentity,
+        maxDepth: Int = 8,
+        maxNodes: Int = 256
+    ) -> RetirementSubtreeState {
+        guard let topNodes = ax.strictChildren(message) else { return .unknown }
+        if topNodes.isEmpty { return .semanticallyEmpty }
+
+        var visited = 0
+        var hasCompletedContent = false
+        var stack: [(element: AXUIElement, depth: Int)] = topNodes.reversed().map { ($0, 1) }
+
+        while let (node, depth) = stack.popLast() {
+            if node == previous.card || node == previous.button {
+                return .activeOrMounted
+            }
+            visited += 1
+            if visited > maxNodes { return .unknown }
+            guard let role = ax.role(node) else { return .unknown }
+
+            if Self.leafRoles.contains(role) {
+                switch role {
+                case kAXScrollBarRole, kAXSplitterRole:
+                    continue
+                case kAXStaticTextRole, kAXTextAreaRole, kAXTextFieldRole:
+                    guard case .value(let text) = ax.textRead(node, kAXValueAttribute) else {
+                        return .unknown
+                    }
+                    if text == labels.waiting {
+                        return .activeOrMounted
+                    }
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hasCompletedContent = true
+                    }
+                case kAXButtonRole:
+                    guard case .value(let id) = ax.textRead(node, kAXIdentifierAttribute),
+                          !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return .unknown
+                    }
+                    if labels.isAuthorizationIdentifier(id) {
+                        return .activeOrMounted
+                    }
+                    hasCompletedContent = true
+                case kAXHeadingRole:
+                    let descRead = ax.textRead(node, kAXDescriptionAttribute)
+                    if descRead.isTransientError { return .unknown }
+                    if case .value(let desc) = descRead,
+                       !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hasCompletedContent = true
+                    }
+                default:
+                    continue
+                }
+                continue
+            }
+
+            guard depth < maxDepth else { return .unknown }
+            guard let children = ax.strictChildren(node) else { return .unknown }
+            for child in children.reversed() {
+                stack.append((child, depth + 1))
             }
         }
-        return true
+
+        return hasCompletedContent ? .completedContent : .semanticallyEmpty
     }
 
     private func waitingForInput(among nodes: [AXUIElement]) -> Bool? {
         var waiting = false
         for node in nodes {
-            guard let role = AX.role(node) else { return nil }
+            guard let role = ax.role(node) else { return nil }
             if role == kAXStaticTextRole {
-                guard let text = AX.text(node, kAXValueAttribute) else { return nil }
+                guard let text = ax.text(node, kAXValueAttribute) else { return nil }
                 waiting = waiting || text == labels.waiting
             }
         }
@@ -351,7 +714,9 @@ struct CardMatcher {
             + (hasAllowThreeEnGroup ? 1 : 0)
             + (hasContinueZhGroup ? 1 : 0)
             + (hasContinueEnGroup ? 1 : 0)
-        guard activeGroupCount > 0 else { return .none }
+        guard activeGroupCount > 0 else {
+            return buttons.contains(where: { $0.identifier.isTransientError }) ? .unreadable : .none
+        }
         guard activeGroupCount == 1 else { return .ambiguous }
         if buttons.contains(where: { $0.identifier.isTransientError }) {
             return .unreadable
@@ -460,6 +825,9 @@ struct CardMatcher {
         readDescription: (Button) -> AXTextRead
     ) -> ButtonGroupResolution<Button> {
         let identifiers = rawButtons.map(readIdentifier)
+        if identifiers.contains(where: \.isTransientError) {
+            return .unreadable
+        }
         guard identifiers.contains(where: {
             guard case .value(let id) = $0 else { return false }
             return labels.isAuthorizationIdentifier(id)
@@ -494,63 +862,503 @@ struct CardMatcher {
         }
     }
 
-    private func scan(row: AXUIElement, message: AXUIElement) -> CardScan {
-        guard let nodes = AX.children(message), let waiting = waitingForInput(among: nodes) else { return .unavailable }
-        guard waiting else { return .clear }
-        var candidate: (card: AXUIElement, button: AXUIElement, wrapperIndex: Int, confirmID: String, expectedLabel: String, rejects: Bool, controls: CardSample.Controls, detailPrompt: String?)?
-        for (index, wrapper) in nodes.enumerated() where AX.role(wrapper) == kAXGroupRole {
-            guard let groups = AX.children(wrapper, role: kAXGroupRole) else { return .unavailable }
-            for group in groups {
-                guard let buttons = AX.children(group, role: kAXButtonRole) else { return .unavailable }
-                switch Self.resolveButtonGroup(
-                    buttons,
-                    labels: labels,
-                    readIdentifier: { AX.textRead($0, kAXIdentifierAttribute) },
-                    readDescription: { AX.textRead($0, kAXDescriptionAttribute) }
-                ) {
-                case .none:
-                    continue
-                case .unreadable:
-                    return .unavailable
-                case .ambiguous:
-                    return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
-                case .matched(let targetButton, _, let confirmID, let expectedLabel, let rejects, let controls, let detailPrompt):
-                    guard candidate == nil else {
-                        return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
+    private func findUniqueButtonGroup(
+        in message: AXUIElement,
+        nodes: [AXUIElement],
+        maxDepth: Int = 6,
+        maxGroups: Int = 64
+    ) -> ButtonSearchResult {
+        var candidate: MatchedButtonCandidate?
+        var visited = 0
+
+        func inspect(_ group: AXUIElement, wrapperIndex: Int) -> (early: ButtonSearchResult?, childGroups: [AXUIElement]) {
+            guard let children = ax.strictChildren(group) else { return (.unavailable, []) }
+            var buttons: [AXUIElement] = []
+            var childGroups: [AXUIElement] = []
+            for child in children {
+                guard let role = ax.role(child) else { return (.unavailable, []) }
+                if role == kAXButtonRole {
+                    buttons.append(child)
+                } else if role == kAXGroupRole {
+                    childGroups.append(child)
+                }
+            }
+            switch Self.resolveButtonGroup(
+                buttons,
+                labels: labels,
+                readIdentifier: { ax.textRead($0, kAXIdentifierAttribute) },
+                readDescription: { ax.textRead($0, kAXDescriptionAttribute) }
+            ) {
+            case .none:
+                return (nil, childGroups)
+            case .unreadable:
+                return (.unavailable, [])
+            case .ambiguous:
+                return (.ambiguous, [])
+            case .matched(let targetButton, _, let confirmID, let expectedLabel, let rejects, let controls, let detailPrompt):
+                guard candidate == nil else { return (.ambiguous, []) }
+                candidate = MatchedButtonCandidate(
+                    card: group,
+                    button: targetButton,
+                    wrapperIndex: wrapperIndex,
+                    confirmID: confirmID,
+                    expectedLabel: expectedLabel,
+                    rejects: rejects,
+                    controls: controls,
+                    detailPrompt: detailPrompt
+                )
+                return (nil, childGroups)
+            }
+        }
+
+        let rootInspection = inspect(message, wrapperIndex: 0)
+        if let early = rootInspection.early {
+            return early
+        }
+
+        for (wrapperIndex, wrapper) in nodes.enumerated() {
+            guard let role = ax.role(wrapper) else { return .unavailable }
+            guard role == kAXGroupRole else { continue }
+            var stack: [(group: AXUIElement, depth: Int)] = [(wrapper, 0)]
+            while let (group, depth) = stack.popLast() {
+                visited += 1
+                if visited > maxGroups { return .ambiguous }
+                let inspection = inspect(group, wrapperIndex: wrapperIndex)
+                if let early = inspection.early {
+                    return early
+                }
+                if !inspection.childGroups.isEmpty {
+                    guard depth < maxDepth else { return .ambiguous }
+                    for child in inspection.childGroups.reversed() {
+                        stack.append((child, depth + 1))
                     }
-                    candidate = (group, targetButton, index, confirmID, expectedLabel, rejects, controls, detailPrompt)
                 }
             }
         }
-        guard let (card, button, wrapperIndex, confirmID, expectedLabel, rejects, controls, detailPrompt) = candidate else {
-            return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
+        return .ok(candidate)
+    }
+
+    private func readCardBody(
+        in card: AXUIElement,
+        maxDepth: Int = 4,
+        maxNodes: Int = 64
+    ) -> CardBodyRead {
+        guard let children = ax.strictChildren(card) else { return .unavailable }
+        var blocks: [CardContent.BodyBlock] = []
+        var visited = 0
+
+        enum ScrollRead {
+            case ok([String])
+            case unavailable
+            case ambiguous
         }
-        let buttonLabel = Self.confirmLabel(from: AX.text(button, kAXDescriptionAttribute))
-        guard buttonLabel == expectedLabel,
-              let headings = AX.children(card, role: kAXHeadingRole),
-              headings.count <= 1,
-              let textNodes = AX.children(card, role: kAXStaticTextRole) else {
+
+        func readSingleScrollArea(_ scrollArea: AXUIElement, depth: Int) -> ScrollRead {
+            var pieces: [String] = []
+
+            func walkScrollContent(_ container: AXUIElement, currentDepth: Int) -> ScrollRead? {
+                guard let containerChildren = ax.strictChildren(container) else { return .unavailable }
+                for child in containerChildren {
+                    visited += 1
+                    if visited > maxNodes { return .ambiguous }
+                    guard let role = ax.role(child) else { return .unavailable }
+                    switch role {
+                    case kAXScrollBarRole, kAXImageRole, "AXLink":
+                        continue
+                    case kAXStaticTextRole, kAXTextAreaRole:
+                        switch ax.textRead(child, kAXValueAttribute) {
+                        case .value(let value):
+                            pieces.append(value)
+                        case .error(let code) where code != .attributeUnsupported:
+                            return .unavailable
+                        case .noValue, .invalidType, .error:
+                            return .ambiguous
+                        }
+                    case kAXGroupRole:
+                        guard currentDepth < maxDepth else { return .ambiguous }
+                        if let failure = walkScrollContent(child, currentDepth: currentDepth + 1) {
+                            return failure
+                        }
+                    default:
+                        // Nested AXScrollArea or unknown controls inside a scroll area are rejected.
+                        return .ambiguous
+                    }
+                }
+                return nil
+            }
+
+            if let failure = walkScrollContent(scrollArea, currentDepth: depth) {
+                return failure
+            }
+            guard !pieces.isEmpty else { return .unavailable }
+            // Multiple sibling text nodes inside a scroll area lack recoverable delimiter semantics
+            // (inline run vs space vs newline), so reject conservatively rather than guessing.
+            guard pieces.count == 1 else { return .ambiguous }
+            return .ok(pieces)
+        }
+
+        func walkCardGroup(_ group: AXUIElement, depth: Int) -> CardBodyRead? {
+            guard let groupChildren = ax.strictChildren(group) else { return .unavailable }
+            var pendingGroupTexts: [String] = []
+
+            func flushGroupTexts() {
+                if !pendingGroupTexts.isEmpty {
+                    blocks.append(.groupText(pendingGroupTexts))
+                    pendingGroupTexts.removeAll(keepingCapacity: true)
+                }
+            }
+
+            for child in groupChildren {
+                visited += 1
+                if visited > maxNodes { return .ambiguous }
+                guard let role = ax.role(child) else { return .unavailable }
+                switch role {
+                case kAXScrollBarRole, kAXImageRole, "AXLink":
+                    continue
+                case kAXStaticTextRole, kAXTextAreaRole:
+                    switch ax.textRead(child, kAXValueAttribute) {
+                    case .value(let value):
+                        pendingGroupTexts.append(value)
+                    case .error(let code) where code != .attributeUnsupported:
+                        return .unavailable
+                    case .noValue, .invalidType, .error:
+                        return .ambiguous
+                    }
+                case kAXScrollAreaRole:
+                    guard depth < maxDepth else { return .ambiguous }
+                    flushGroupTexts()
+                    switch readSingleScrollArea(child, depth: depth + 1) {
+                    case .ok(let pieces):
+                        blocks.append(.scrollArea(pieces))
+                    case .unavailable:
+                        return .unavailable
+                    case .ambiguous:
+                        return .ambiguous
+                    }
+                case kAXGroupRole:
+                    guard depth < maxDepth else { return .ambiguous }
+                    flushGroupTexts()
+                    if let failure = walkCardGroup(child, depth: depth + 1) {
+                        return failure
+                    }
+                default:
+                    return .ambiguous
+                }
+            }
+            flushGroupTexts()
+            return nil
+        }
+
+        for child in children {
+            guard let role = ax.role(child) else { return .unavailable }
+            switch role {
+            case kAXHeadingRole, kAXButtonRole, kAXScrollBarRole, kAXImageRole, "AXLink":
+                continue
+            case kAXStaticTextRole:
+                switch ax.textRead(child, kAXValueAttribute) {
+                case .value(let value):
+                    guard let links = ax.children(child, role: "AXLink") else { return .unavailable }
+                    blocks.append(.directText(value, hasLink: !links.isEmpty))
+                case .noValue, .invalidType, .error:
+                    return .unavailable
+                }
+            case kAXTextAreaRole:
+                switch ax.textRead(child, kAXValueAttribute) {
+                case .value(let value):
+                    blocks.append(.directTextArea(value))
+                case .error(let code) where code != .attributeUnsupported:
+                    return .unavailable
+                case .noValue, .invalidType, .error:
+                    return .ambiguous
+                }
+            case kAXScrollAreaRole:
+                switch readSingleScrollArea(child, depth: 0) {
+                case .ok(let pieces):
+                    blocks.append(.scrollArea(pieces))
+                case .unavailable:
+                    return .unavailable
+                case .ambiguous:
+                    return .ambiguous
+                }
+            case kAXGroupRole:
+                if let failure = walkCardGroup(child, depth: 0) {
+                    return failure
+                }
+            default:
+                return .ambiguous
+            }
+        }
+        return .ok(blocks)
+    }
+
+    enum CardSemantics: Equatable {
+        case valid(VerifiedRequestIdentity?)
+        case invalidCommand
+    }
+
+    static func evaluateCardSemantics(
+        layout: Transcript.Layout,
+        heading: String?,
+        blocks: [CardContent.BodyBlock],
+        permission: PermissionCard
+    ) -> CardSemantics {
+        let isDetailsMarker: (String) -> Bool = { $0 == "Details" || $0 == "详细信息" }
+        let anyDetailsText = blocks.contains { $0.texts.contains(where: isDetailsMarker) }
+
+        if anyDetailsText {
+            if blocks.contains(where: { $0.texts.contains(where: PermissionCard.hasInvalidTerminalDetails) }) {
+                return .invalidCommand
+            }
+            let detailsIdentity = extractDetailsRequestIdentity(heading: heading, blocks: blocks)
+            if heading == "运行命令" {
+                if case .terminalCommand = detailsIdentity,
+                   permission.evidence == .details,
+                   permission.category == .terminalLocal || permission.category == .terminalNetwork {
+                    return .valid(detailsIdentity)
+                }
+                return .invalidCommand
+            }
+            return .valid(detailsIdentity)
+        }
+
+        if heading == "运行命令" {
+            guard let command = extractVerifiedCommandBody(
+                layout: layout,
+                blocks: blocks,
+                permission: permission
+            ) else {
+                return .invalidCommand
+            }
+            return .valid(.terminalCommand(command))
+        }
+
+        return .valid(nil)
+    }
+
+    private static func extractDetailsRequestIdentity(
+        heading: String?,
+        blocks: [CardContent.BodyBlock]
+    ) -> VerifiedRequestIdentity? {
+        let isDetailsMarker: (String) -> Bool = { $0 == "Details" || $0 == "详细信息" }
+        var markerIndices: [Int] = []
+        for (index, block) in blocks.enumerated() {
+            if case .directText(let value, _) = block, isDetailsMarker(value) {
+                markerIndices.append(index)
+            } else if block.texts.contains(where: isDetailsMarker) {
+                return nil
+            }
+        }
+        guard markerIndices.count == 1,
+              let markerIndex = markerIndices.first,
+              markerIndex <= 1,
+              markerIndex + 1 < blocks.count else {
+            return nil
+        }
+        let prompt: String?
+        if markerIndex == 1 {
+            guard case .directText(let promptText, _) = blocks[0] else { return nil }
+            prompt = promptText
+        } else {
+            prompt = nil
+        }
+        let rawPayload: String
+        switch blocks[markerIndex + 1] {
+        case .directText(let value, _), .directTextArea(let value):
+            rawPayload = value
+        case .scrollArea(let pieces) where pieces.count == 1:
+            rawPayload = pieces[0]
+        default:
+            return nil
+        }
+        for trailing in blocks[(markerIndex + 2)...] {
+            guard case .directText(let footer, _) = trailing,
+                  !footer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+        }
+        let allowsPlainDetailText = markerIndex == 1 && blocks.count == 3
+        return PermissionCard.extractDetailsIdentity(
+            heading: heading,
+            prompt: prompt,
+            rawPayload: rawPayload,
+            allowsPlainDetailText: allowsPlainDetailText
+        )
+    }
+
+    private static func extractVerifiedCommandBody(
+        layout: Transcript.Layout,
+        blocks: [CardContent.BodyBlock],
+        permission: PermissionCard
+    ) -> String? {
+        guard permission.parameters == .commandText else { return nil }
+
+        var labelIndices: [Int] = []
+        var scrollIndices: [Int] = []
+        for (index, block) in blocks.enumerated() {
+            switch block {
+            case .directText(let value, _):
+                if value == "命令" { labelIndices.append(index) }
+            case .scrollArea:
+                scrollIndices.append(index)
+            case .groupText, .directTextArea:
+                // Ordinary AXGroup text or raw text areas cannot impersonate or accompany a command container.
+                return nil
+            }
+        }
+        guard labelIndices.count == 1, let labelIndex = labelIndices.first, labelIndex >= 1 else {
+            return nil
+        }
+        for leading in blocks[0..<labelIndex] {
+            guard case .directText(let prompt, _) = leading,
+                  !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+        }
+
+        // 1. Unique command AXScrollArea (direct or wrapped in AXGroup) immediately following "命令".
+        if scrollIndices.count == 1 {
+            guard scrollIndices[0] == labelIndex + 1,
+                  case .scrollArea(let pieces) = blocks[labelIndex + 1],
+                  pieces.count == 1 else {
+                return nil
+            }
+            let command = pieces[0]
+            guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  labelIndex + 2 < blocks.count else {
+                return nil
+            }
+            for trailing in blocks[(labelIndex + 2)...] {
+                guard case .directText(let footer, _) = trailing,
+                      !footer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+            }
+            return command
+        }
+
+        // 2. Legacy table-only 4-segment inline direct command with verified AXLink risk footer.
+        if scrollIndices.isEmpty,
+           layout == .table,
+           blocks.count == 4,
+           labelIndex == 1,
+           case .directText(let command, let cmdHasLink) = blocks[2],
+           !cmdHasLink,
+           !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           case .directText(let footer, let footerHasLink) = blocks[3],
+           footerHasLink,
+           !footer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return command
+        }
+
+        return nil
+    }
+
+    private func scan(
+        row: AXUIElement,
+        message: AXUIElement,
+        layout: Transcript.Layout,
+        flatContext: (children: [AXUIElement], rowIndex: Int)?
+    ) -> CardScan {
+        guard let nodes = ax.strictChildren(message), let waiting = waitingForInput(among: nodes) else { return .unavailable }
+        guard waiting else { return .clear }
+        let candidate: MatchedButtonCandidate
+        switch findUniqueButtonGroup(in: message, nodes: nodes) {
+        case .unavailable:
+            return .unavailable
+        case .ambiguous:
+            return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
+        case .ok(let found):
+            guard let found else {
+                return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
+            }
+            candidate = found
+        }
+        let buttonLabel = Self.confirmLabel(from: ax.text(candidate.button, kAXDescriptionAttribute))
+        guard buttonLabel == candidate.expectedLabel,
+              let headings = ax.children(candidate.card, role: kAXHeadingRole),
+              headings.count <= 1 else {
             return .manual("已发现待确认卡片，标题或按钮无法核验", sample: CardSample(controls: .unreadable))
         }
-        let heading = headings.first.flatMap { AX.text($0, kAXDescriptionAttribute) }
-        let text = textNodes.compactMap { AX.text($0, kAXValueAttribute) }
-        guard text.count == textNodes.count, headings.isEmpty || heading != nil else { return .unavailable }
-        let networkNotice = rejects && heading == "运行命令" && wrapperIndex > 0
-            && hasNetworkNotice(in: nodes[wrapperIndex - 1])
-        let permission = PermissionCard.classify(heading: heading, text: text, networkNotice: networkNotice)
-        let sample = CardSample(controls: controls, heading: heading != nil,
-                                textFields: text.count, details: text.contains("Details") || text.contains("详细信息"),
+        let heading = headings.first.flatMap { ax.text($0, kAXDescriptionAttribute) }
+        guard headings.isEmpty || heading != nil else { return .unavailable }
+        let blocks: [CardContent.BodyBlock]
+        switch readCardBody(in: candidate.card) {
+        case .unavailable:
+            return .unavailable
+        case .ambiguous:
+            return .manual("已发现待确认卡片，标题或按钮无法核验", sample: CardSample(controls: .unreadable))
+        case .ok(let readBlocks):
+            blocks = readBlocks
+        }
+        let segments = blocks.flatMap(\.segments)
+        let directText = segments.compactMap { segment -> String? in
+            if case .direct(let value) = segment { return value }
+            return nil
+        }
+        let nestedText = segments.compactMap { segment -> String? in
+            if case .nested(let value) = segment { return value }
+            return nil
+        }
+        let orderedText = segments.map(\.value)
+        let hasNotice: Bool
+        if let flatContext {
+            hasNotice = hasFlatNetworkNotice(in: flatContext.children, before: flatContext.rowIndex)
+                || (candidate.wrapperIndex > 0 && hasNetworkNotice(in: nodes[candidate.wrapperIndex - 1]))
+        } else {
+            hasNotice = candidate.wrapperIndex > 0 && hasNetworkNotice(in: nodes[candidate.wrapperIndex - 1])
+        }
+        let networkNotice = candidate.rejects && heading == "运行命令" && hasNotice
+        let permission = PermissionCard.classify(heading: heading, text: orderedText, networkNotice: networkNotice)
+        let sample = CardSample(controls: candidate.controls, heading: heading != nil,
+                                textFields: orderedText.count,
+                                details: orderedText.contains("Details") || orderedText.contains("详细信息"),
                                 networkNotice: networkNotice, permission: permission)
-        let content = CardContent(heading: heading, text: text, rejects: rejects, networkNotice: networkNotice,
-                                  controls: controls, confirmID: confirmID, confirmLabel: expectedLabel,
-                                  detailPrompt: detailPrompt)
-        return .pending(CardIdentity(row: row, card: card, button: button), content, permission, sample)
+        let requestIdentity: VerifiedRequestIdentity?
+        switch Self.evaluateCardSemantics(
+            layout: layout,
+            heading: heading,
+            blocks: blocks,
+            permission: permission
+        ) {
+        case .invalidCommand:
+            return .manual("运行命令卡片缺少可核验命令正文", sample: sample)
+        case .valid(let identity):
+            requestIdentity = identity
+        }
+        let content = CardContent(heading: heading, text: directText, nestedText: nestedText,
+                                  segments: segments, blocks: blocks,
+                                  rejects: candidate.rejects, networkNotice: networkNotice,
+                                  controls: candidate.controls, confirmID: candidate.confirmID,
+                                  confirmLabel: candidate.expectedLabel,
+                                  detailPrompt: candidate.detailPrompt,
+                                  permission: permission)
+        let identity = CardIdentity(row: row, card: candidate.card, button: candidate.button,
+                                    requestKind: requestIdentity?.kind,
+                                    requestDigest: requestIdentity?.sha256Digest)
+        return .pending(identity, content, permission, sample)
     }
 
     private func hasNetworkNotice(in group: AXUIElement) -> Bool {
-        guard AX.role(group) == kAXGroupRole, let fields = AX.children(group, role: kAXTextAreaRole),
+        guard ax.role(group) == kAXGroupRole, let fields = ax.children(group, role: kAXTextAreaRole),
               fields.count == 1, let field = fields.first,
-              let text = AX.text(field, kAXValueAttribute) else { return false }
+              let text = ax.text(field, kAXValueAttribute) else { return false }
         return text.hasPrefix("我需要运行一个需要网络访问权限的命令。")
+    }
+
+    private func hasFlatNetworkNotice(in listChildren: [AXUIElement], before rowIndex: Int) -> Bool {
+        var index = rowIndex - 1
+        while index >= 0 {
+            let node = listChildren[index]
+            guard let role = ax.role(node) else { return false }
+            if role == "AXLink" {
+                index -= 1
+                continue
+            }
+            if role == kAXStaticTextRole, let text = ax.text(node, kAXValueAttribute) {
+                return text.hasPrefix("我需要运行一个需要网络访问权限的命令。")
+            }
+            return hasNetworkNotice(in: node)
+        }
+        return false
     }
 }
