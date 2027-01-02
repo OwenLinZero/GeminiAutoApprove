@@ -6,9 +6,11 @@ import XCTest
 private final class MockAXTree {
     private var nextPID: pid_t = 90_000
     private var attributes: [AXUIElement: [String: (AXError, CFTypeRef?)]] = [:]
+    private var sequences: [AXUIElement: [String: [(AXError, CFTypeRef?)]]] = [:]
 
     func makeElement(
         role: String? = nil,
+        subrole: String? = nil,
         identifier: String? = nil,
         value: String? = nil,
         description: String? = nil,
@@ -18,6 +20,7 @@ private final class MockAXTree {
         let element = AXUIElementCreateApplication(nextPID)
         var attrs: [String: (AXError, CFTypeRef?)] = [:]
         if let role { attrs[kAXRoleAttribute] = (.success, role as CFString) }
+        if let subrole { attrs[kAXSubroleAttribute] = (.success, subrole as CFString) }
         if let identifier { attrs[kAXIdentifierAttribute] = (.success, identifier as CFString) }
         if let value { attrs[kAXValueAttribute] = (.success, value as CFString) }
         if let description { attrs[kAXDescriptionAttribute] = (.success, description as CFString) }
@@ -28,6 +31,11 @@ private final class MockAXTree {
 
     func set(_ element: AXUIElement, attribute: String, status: AXError, value: CFTypeRef? = nil) {
         attributes[element, default: [:]][attribute] = (status, value)
+        sequences[element]?.removeValue(forKey: attribute)
+    }
+
+    func setSequence(_ element: AXUIElement, attribute: String, responses: [(AXError, CFTypeRef?)]) {
+        sequences[element, default: [:]][attribute] = responses
     }
 
     func setChildren(_ element: AXUIElement, _ children: [AXUIElement], status: AXError = .success) {
@@ -39,7 +47,12 @@ private final class MockAXTree {
     }
 
     func readAttribute(_ element: AXUIElement, _ attribute: String) -> (AXError, CFTypeRef?) {
-        attributes[element]?[attribute] ?? (.noValue, nil)
+        if var queue = sequences[element]?[attribute], !queue.isEmpty {
+            let next = queue.count > 1 ? queue.removeFirst() : queue[0]
+            sequences[element]?[attribute] = queue
+            return next
+        }
+        return attributes[element]?[attribute] ?? (.noValue, nil)
     }
 
     func makeMatcher() -> CardMatcher {
@@ -1338,4 +1351,1037 @@ final class Round5Tests: XCTestCase {
     }
     func testControlEmptySame() throws { try runFlatCase(status:nil) }
     func testControlEmptyDistinct() throws { try runFlatCase(status:nil,distinct:true) }
+}
+
+final class TableNativeControlRetirementTests: XCTestCase {
+    private struct AllowOnceTableRow {
+        let row: AXUIElement
+        let message: AXUIElement
+        let wrapper: AXUIElement
+        let card: AXUIElement
+        let allowOnceButton: AXUIElement
+        let waitingText: AXUIElement
+    }
+
+    private func makeStepListGroup(
+        _ tree: MockAXTree,
+        entries: [String] = ["检查偏好设置", "SampleTool：List items", "SampleTool · 允许一次"]
+    ) -> AXUIElement {
+        let items = entries.map { text -> AXUIElement in
+            let label = tree.makeElement(role: kAXStaticTextRole, value: text)
+            let inner = tree.makeElement(role: kAXGroupRole, children: [label])
+            return tree.makeElement(role: kAXGroupRole, children: [inner])
+        }
+        return tree.makeElement(role: kAXGroupRole, children: items)
+    }
+
+    private func makeEmptyTextAreaGroup(_ tree: MockAXTree) -> AXUIElement {
+        let area = tree.makeElement(role: kAXTextAreaRole, value: "")
+        return tree.makeElement(role: kAXGroupRole, children: [area])
+    }
+
+    private func makeTopDisclosureButton(
+        _ tree: MockAXTree,
+        description: String = "需要输入内容",
+        value: String = "已收起",
+        identifier: String? = nil
+    ) -> AXUIElement {
+        tree.makeElement(role: kAXButtonRole, identifier: identifier, value: value, description: description)
+    }
+
+    private func makeResponseActionBar(
+        _ tree: MockAXTree,
+        moreActionsIdentifier: String? = nil,
+        moreActionsDescription: String = "More actions",
+        copyDescription: String = "Copy response",
+        thumbUpIdentifier: String = "thumb-up-unselected"
+    ) -> AXUIElement {
+        let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: thumbUpIdentifier, description: "Good response")
+        let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+        let copy = tree.makeElement(role: kAXButtonRole, identifier: "copy-button", description: copyDescription)
+        let more = tree.makeElement(role: kAXButtonRole, identifier: moreActionsIdentifier, description: moreActionsDescription)
+        return tree.makeElement(role: kAXGroupRole, children: [thumbUp, thumbDown, copy, more])
+    }
+
+    private func makeAllowOnceCardWrapper(
+        _ tree: MockAXTree,
+        service: String = "SampleTool",
+        tool: String = "list items"
+    ) -> (wrapper: AXUIElement, card: AXUIElement, allowOnceButton: AXUIElement) {
+        let heading = tree.makeElement(role: kAXHeadingRole, description: service)
+        let prompt = tree.makeElement(role: kAXStaticTextRole, value: "要允许 Gemini 使用“\(tool)”吗？")
+        let link = tree.makeElement(role: "AXLink", identifier: "https://example.test/permissions", description: "查看权限")
+        let notice = tree.makeElement(
+            role: kAXStaticTextRole,
+            value: "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限",
+            children: [link]
+        )
+        let disallow = tree.makeElement(role: kAXButtonRole, identifier: "tab_stop_不允许", description: "不允许")
+        let allowOnce = tree.makeElement(role: kAXButtonRole, identifier: "tab_stop_允许一次", description: "允许一次")
+        let alwaysAllow = tree.makeElement(role: kAXButtonRole, identifier: "tab_stop_始终允许", description: "始终允许")
+        let card = tree.makeElement(
+            role: kAXGroupRole,
+            description: service,
+            children: [heading, prompt, notice, disallow, allowOnce, alwaysAllow]
+        )
+        let wrapper = tree.makeElement(role: kAXGroupRole, children: [card])
+        return (wrapper, card, allowOnce)
+    }
+
+    private func buildAllowOnceTableRow(
+        _ tree: MockAXTree,
+        service: String = "SampleTool",
+        tool: String = "list items"
+    ) -> AllowOnceTableRow {
+        let disclosure = makeTopDisclosureButton(tree, description: "需要输入内容", value: "已收起")
+        let steps = makeStepListGroup(tree, entries: ["检查偏好设置", "\(service)：准备调用"])
+        let emptyArea = makeEmptyTextAreaGroup(tree)
+        let cardParts = makeAllowOnceCardWrapper(tree, service: service, tool: tool)
+        let waiting = tree.makeElement(role: kAXStaticTextRole, value: "正在等待输入")
+        let message = tree.makeElement(
+            role: kAXGroupRole,
+            children: [disclosure, steps, emptyArea, cardParts.wrapper, waiting]
+        )
+        let cell = tree.makeElement(role: kAXCellRole, children: [message])
+        let row = tree.makeElement(role: kAXRowRole, children: [cell])
+        return AllowOnceTableRow(
+            row: row,
+            message: message,
+            wrapper: cardParts.wrapper,
+            card: cardParts.card,
+            allowOnceButton: cardParts.allowOnceButton,
+            waitingText: waiting
+        )
+    }
+
+    // MARK: - Positive Cases
+
+    func testTableRetirementSucceedsWithTopDisclosureButtonCollapsedAndExpanded() throws {
+        for disclosureState in ["已收起", "已展开"] {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card (\(disclosureState))")
+            }
+
+            let disclosure = makeTopDisclosureButton(tree, description: "需要输入内容", value: disclosureState)
+            let steps = makeStepListGroup(tree, entries: ["检查偏好设置", "SampleTool：List projects", "SampleTool · 允许一次"])
+            tree.setChildren(row.message, [disclosure, steps, makeEmptyTextAreaGroup(tree)])
+
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected clear after first card disappears (\(disclosureState))")
+            }
+            XCTAssertTrue(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Expected table retirement with top disclosure state \(disclosureState)"
+            )
+        }
+
+        // Completed collapsed reply where topNodes[1] is directly the non-empty reply StaticText.
+        let tree = MockAXTree()
+        let matcher = tree.makeMatcher()
+        let row = buildAllowOnceTableRow(tree, tool: "list projects")
+        let window = tree.buildTableWindow(listChildren: [row.row])
+        let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+        guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected initial pending card")
+        }
+        let disclosure = makeTopDisclosureButton(tree, description: "完成了工具调用。", value: "已收起")
+        let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成只读查询。")
+        tree.setChildren(row.message, [disclosure, reply])
+        guard case .clear = matcher.scan(transcript) else { return XCTFail("Expected clear") }
+        XCTAssertTrue(matcher.previousRowIsRetired(prior, in: transcript))
+    }
+
+    func testSameTableRowSecondIndependentCardProceedsAfterClearAndGateClear() throws {
+        let tree = MockAXTree()
+        let matcher = tree.makeMatcher()
+        let row = buildAllowOnceTableRow(tree, tool: "list projects")
+        let window = tree.buildTableWindow(listChildren: [row.row])
+        let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+        let conversation = Conversation(window: window.window, title: "Fixture", sessionID: "sess-1")
+
+        guard case .pending(let firstID, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected first pending card")
+        }
+        var gate = AttemptGate()
+        gate.record(firstID, in: conversation)
+
+        // First card disappears while assistant keeps running in the same AXRow.
+        let disclosure = makeTopDisclosureButton(tree, description: "正在运行", value: "已收起")
+        let steps = makeStepListGroup(tree, entries: ["SampleTool：List projects", "SampleTool · 允许一次"])
+        let emptyArea = makeEmptyTextAreaGroup(tree)
+        tree.setChildren(row.message, [disclosure, steps, emptyArea])
+
+        guard case .clear = matcher.scan(transcript) else {
+            return XCTFail("Expected clear between consecutive cards in same row")
+        }
+        XCTAssertTrue(matcher.previousRowIsRetired(firstID, in: transcript))
+        gate.clear(in: conversation)
+
+        // Second independent card mounts in the exact same AXRow.
+        let secondCard = makeAllowOnceCardWrapper(tree, service: "SampleTool", tool: "list models")
+        let secondWaiting = tree.makeElement(role: kAXStaticTextRole, value: "正在等待输入")
+        tree.setChildren(row.message, [disclosure, steps, emptyArea, secondCard.wrapper, secondWaiting])
+
+        guard case .pending(let secondID, let secondContent, _, _) = matcher.scan(transcript),
+              case .pending(let rereadID, let rereadContent, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected second pending card in same row")
+        }
+        XCTAssertEqual(secondID, rereadID)
+        XCTAssertEqual(secondContent, rereadContent)
+        XCTAssertEqual(secondID.row, firstID.row)
+        XCTAssertNil(gate.considerationBlockReason(secondID, in: conversation))
+        XCTAssertTrue(gate.permits(secondID, in: conversation, previousIsRetired: true))
+    }
+
+    func testCompletedReplyWithTopDisclosureAndBottomMoreActionsAllowsNextTurnRow() throws {
+        let tree = MockAXTree()
+        let matcher = tree.makeMatcher()
+        let firstRow = buildAllowOnceTableRow(tree, tool: "list projects")
+        let window = tree.buildTableWindow(listChildren: [firstRow.row])
+        let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+        let conversation = Conversation(window: window.window, title: "Fixture", sessionID: "sess-1")
+
+        guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected first pending card")
+        }
+        var gate = AttemptGate()
+        gate.record(prior, in: conversation)
+
+        // Turn 1 finishes with top disclosure, step list, final reply text, and bottom 4-button action bar.
+        let disclosure = makeTopDisclosureButton(tree, description: "完成了项目列表查询。", value: "已收起")
+        let steps = makeStepListGroup(tree, entries: ["SampleTool：List projects", "SampleTool · 允许一次"])
+        let reply = tree.makeElement(role: kAXStaticTextRole, value: "已列出可用项目。")
+        let actionBar = makeResponseActionBar(tree)
+        tree.setChildren(firstRow.message, [disclosure, steps, reply, actionBar])
+
+        // Turn 2 mounts a new AXRow with a new authorization card.
+        let nextRow = buildAllowOnceTableRow(tree, tool: "list models")
+        let contentColumn = tree.makeElement(role: kAXColumnRole, identifier: "content", children: [])
+        tree.setChildren(window.list, [contentColumn, firstRow.row, nextRow.row])
+
+        guard case .pending(let current, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected next-turn pending card")
+        }
+        let retired = matcher.previousRowIsRetired(prior, before: current, in: transcript)
+        XCTAssertTrue(retired)
+        XCTAssertTrue(gate.permits(current, in: conversation, previousIsRetired: retired))
+    }
+
+    func testTopDisclosureAndBottomMoreActionsEachWorkIndependentlyWithCompletedContent() throws {
+        // 1. Top disclosure button only (no bottom action bar).
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card")
+            }
+            let disclosure = makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+            let steps = makeStepListGroup(tree, entries: ["SampleTool · 允许一次"])
+            tree.setChildren(row.message, [disclosure, steps])
+            XCTAssertTrue(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+
+        // 2. Bottom More actions bar only (no top disclosure button).
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card")
+            }
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已返回最终结果。")
+            let actionBar = makeResponseActionBar(tree)
+            tree.setChildren(row.message, [reply, actionBar])
+            XCTAssertTrue(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+    }
+
+    // MARK: - Negative Cases
+
+    func testSpoofedDisclosureOrMoreActionsOutsideVerifiedStructureAreRejected() throws {
+        let cases: [(String, (MockAXTree, AXUIElement) -> Void)] = [
+            ("disclosure at non-zero top index", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+                let spoof = self.makeTopDisclosureButton(tree, description: "步骤详情", value: "已收起")
+                tree.setChildren(message, [reply, spoof])
+            }),
+            ("disclosure nested inside AXGroup", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+                let spoof = self.makeTopDisclosureButton(tree, description: "步骤详情", value: "已收起")
+                let nested = tree.makeElement(role: kAXGroupRole, children: [spoof])
+                tree.setChildren(message, [reply, nested])
+            }),
+            ("standalone More actions button at top level", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+                let spoof = tree.makeElement(role: kAXButtonRole, description: "More actions")
+                tree.setChildren(message, [reply, spoof])
+            }),
+            ("More actions bar nested inside extra wrapper AXGroup", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+                let nestedBar = tree.makeElement(role: kAXGroupRole, children: [self.makeResponseActionBar(tree)])
+                tree.setChildren(message, [reply, nestedBar])
+            }),
+            ("More actions bar not at last top-level position", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+                let actionBar = self.makeResponseActionBar(tree)
+                let trailing = tree.makeElement(role: kAXStaticTextRole, value: "后续文本")
+                tree.setChildren(message, [reply, actionBar, trailing])
+            }),
+            ("top disclosure followed by non-step group with button", { tree, message in
+                let disclosure = self.makeTopDisclosureButton(tree, description: "步骤详情", value: "已收起")
+                let otherButton = tree.makeElement(role: kAXButtonRole, identifier: "other-control", description: "Other")
+                let nonStepGroup = tree.makeElement(role: kAXGroupRole, children: [otherButton])
+                tree.setChildren(message, [disclosure, nonStepGroup])
+            }),
+        ]
+
+        for (label, mutate) in cases {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree)
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            mutate(tree, row.message)
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must reject: \(label)")
+        }
+    }
+
+    func testToolDisclosureNoIDAuthAndUnknownButtonsAreRejected() throws {
+        let badTopButtons: [(String, (MockAXTree) -> AXUIElement)] = [
+            ("tool disclosure prompt at topNodes[0]", { tree in
+                self.makeTopDisclosureButton(tree, description: "要允许 Gemini 使用“list models”吗？", value: "已收起")
+            }),
+            ("no-ID zh allow button disguised as disclosure", { tree in
+                self.makeTopDisclosureButton(tree, description: "允许一次", value: "已收起")
+            }),
+            ("no-ID zh shortcut allow button disguised as disclosure", { tree in
+                self.makeTopDisclosureButton(tree, description: "允许，键盘快捷键为 Command Return", value: "已收起")
+            }),
+            ("no-ID en allow button disguised as disclosure", { tree in
+                self.makeTopDisclosureButton(tree, description: "Allow once", value: "已收起")
+            }),
+            ("waiting marker disguised as disclosure", { tree in
+                self.makeTopDisclosureButton(tree, description: "正在等待输入", value: "已收起")
+            }),
+            ("unverified English Collapsed disclosure value", { tree in
+                self.makeTopDisclosureButton(tree, description: "Completed steps", value: "Collapsed")
+            }),
+            ("unknown no-ID button without disclosure value", { tree in
+                tree.makeElement(role: kAXButtonRole, description: "查看详情")
+            }),
+        ]
+
+        for (label, makeButton) in badTopButtons {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree)
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            let steps = makeStepListGroup(tree, entries: ["已完成步骤"])
+            tree.setChildren(row.message, [makeButton(tree), steps])
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must reject: \(label)")
+        }
+    }
+
+    func testAttributeErrorsBlankIDAndMissingOrVariantActionBarSiblingsAreRejected() throws {
+        let cases: [(String, (MockAXTree, AXUIElement) -> Void)] = [
+            ("disclosure button with empty string identifier", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起", identifier: "")
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("disclosure button with whitespace identifier", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起", identifier: "   ")
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("disclosure button with transient identifier read error", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                tree.set(button, attribute: kAXIdentifierAttribute, status: .cannotComplete)
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("disclosure button with attributeUnsupported identifier", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                tree.set(button, attribute: kAXIdentifierAttribute, status: .attributeUnsupported)
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("disclosure button with invalidType identifier", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                tree.set(button, attribute: kAXIdentifierAttribute, status: .success, value: NSNumber(value: 1))
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("More actions with empty string identifier", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let bar = self.makeResponseActionBar(tree, moreActionsIdentifier: "")
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("More actions with transient identifier read error", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: "thumb-up-unselected", description: "Good response")
+                let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+                let copy = tree.makeElement(role: kAXButtonRole, identifier: "copy-button", description: "Copy response")
+                let more = tree.makeElement(role: kAXButtonRole, description: "More actions")
+                tree.set(more, attribute: kAXIdentifierAttribute, status: .cannotComplete)
+                let bar = tree.makeElement(role: kAXGroupRole, children: [thumbUp, thumbDown, copy, more])
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("action bar missing copy-button sibling", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: "thumb-up-unselected", description: "Good response")
+                let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+                let more = tree.makeElement(role: kAXButtonRole, description: "More actions")
+                let bar = tree.makeElement(role: kAXGroupRole, children: [thumbUp, thumbDown, more])
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("action bar siblings out of order", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+                let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: "thumb-up-unselected", description: "Good response")
+                let copy = tree.makeElement(role: kAXButtonRole, identifier: "copy-button", description: "Copy response")
+                let more = tree.makeElement(role: kAXButtonRole, description: "More actions")
+                let bar = tree.makeElement(role: kAXGroupRole, children: [thumbDown, thumbUp, copy, more])
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("unverified Chinese action bar variant", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let bar = self.makeResponseActionBar(tree, moreActionsDescription: "更多操作", copyDescription: "复制回复")
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("unverified thumb-up-selected action bar variant", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let bar = self.makeResponseActionBar(tree, thumbUpIdentifier: "thumb-up-selected")
+                tree.setChildren(message, [reply, bar])
+            }),
+            ("disclosure button with transient description read error", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                tree.set(button, attribute: kAXDescriptionAttribute, status: .cannotComplete)
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("disclosure button with transient value read error", { tree, message in
+                let button = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                tree.set(button, attribute: kAXValueAttribute, status: .cannotComplete)
+                tree.setChildren(message, [button, self.makeStepListGroup(tree, entries: ["步骤完成"])])
+            }),
+            ("unverified 5-button action bar with Regenerate", { tree, message in
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+                let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: "thumb-up-unselected", description: "Good response")
+                let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+                let regenerate = tree.makeElement(role: kAXButtonRole, description: "Regenerate")
+                let copy = tree.makeElement(role: kAXButtonRole, identifier: "copy-button", description: "Copy response")
+                let more = tree.makeElement(role: kAXButtonRole, description: "More actions")
+                let bar = tree.makeElement(role: kAXGroupRole, children: [thumbUp, thumbDown, regenerate, copy, more])
+                tree.setChildren(message, [reply, bar])
+            }),
+        ]
+
+        for (label, mutate) in cases {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree)
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            mutate(tree, row.message)
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must reject: \(label)")
+        }
+    }
+
+    func testResidualCardButtonWaitingMarkerOrAuthButtonOverridesNativeControls() throws {
+        let cases: [(String, (MockAXTree, AllowOnceTableRow) -> [AXUIElement])] = [
+            ("previous.card still mounted", { tree, row in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    row.card,
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+            ("previous.button still mounted", { tree, row in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    row.allowOnceButton,
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+            ("waiting marker still present", { tree, _ in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    tree.makeElement(role: kAXStaticTextRole, value: "正在等待输入"),
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+            ("residual authorization button still present", { tree, _ in
+                let residualAuth = tree.makeElement(role: kAXButtonRole, identifier: "tab_stop_允许一次", description: "允许一次")
+                let holder = tree.makeElement(role: kAXGroupRole, children: [residualAuth])
+                return [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    holder,
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+        ]
+
+        for (label, buildChildren) in cases {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree)
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            tree.setChildren(row.message, buildChildren(tree, row))
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must block when \(label)")
+        }
+    }
+
+    func testExemptNativeControlsAloneWithoutCompletedContentFailClosed() throws {
+        let cases: [(String, (MockAXTree) -> [AXUIElement])] = [
+            ("top disclosure alone", { tree in
+                [self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起")]
+            }),
+            ("top disclosure with empty group", { tree in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    tree.makeElement(role: kAXGroupRole, children: []),
+                ]
+            }),
+            ("top disclosure with whitespace-only step text", { tree in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["   "]),
+                ]
+            }),
+            ("bottom action bar alone", { tree in
+                [self.makeResponseActionBar(tree)]
+            }),
+            ("empty static text plus bottom action bar", { tree in
+                [
+                    tree.makeElement(role: kAXStaticTextRole, value: ""),
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+            ("top disclosure plus empty text area plus bottom action bar", { tree in
+                [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeEmptyTextAreaGroup(tree),
+                    self.makeResponseActionBar(tree),
+                ]
+            }),
+        ]
+
+        for (label, buildChildren) in cases {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree)
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            tree.setChildren(row.message, buildChildren(tree))
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must reject without completed content: \(label)")
+        }
+    }
+
+    func testSameTableRowSecondCardWithoutReliableRetirementRemainsBlockedByGate() throws {
+        let tree = MockAXTree()
+        let matcher = tree.makeMatcher()
+        let row = buildAllowOnceTableRow(tree, tool: "list projects")
+        let window = tree.buildTableWindow(listChildren: [row.row])
+        let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+        let conversation = Conversation(window: window.window, title: "Fixture", sessionID: "sess-1")
+
+        guard case .pending(let firstID, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected first pending card")
+        }
+        var gate = AttemptGate()
+        gate.record(firstID, in: conversation)
+
+        // Mount a second distinct card directly in the same AXRow without clearing the unresolved attempt.
+        let disclosure = makeTopDisclosureButton(tree, description: "需要输入内容", value: "已收起")
+        let steps = makeStepListGroup(tree, entries: ["SampleTool · 允许一次"])
+        let secondCard = makeAllowOnceCardWrapper(tree, service: "SampleTool", tool: "list models")
+        let secondWaiting = tree.makeElement(role: kAXStaticTextRole, value: "正在等待输入")
+        tree.setChildren(row.message, [disclosure, steps, secondCard.wrapper, secondWaiting])
+
+        guard case .pending(let secondID, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected second pending card")
+        }
+        XCTAssertEqual(secondID.row, firstID.row)
+        XCTAssertEqual(gate.considerationBlockReason(secondID, in: conversation), .sameRowRedraw)
+        XCTAssertFalse(gate.permits(secondID, in: conversation, previousIsRetired: false))
+    }
+
+    func testFlatLayoutDoesNotExemptTableNativeControls() throws {
+        // 1. Flat layout with top disclosure button + step group must still fail closed.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = tree.buildFlatCardRow(command: "echo first")
+            let window = tree.buildFlatWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            XCTAssertEqual(transcript.layout, .flat)
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card in flat layout")
+            }
+            let disclosure = makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+            let steps = makeStepListGroup(tree, entries: ["已完成"])
+            tree.setChildren(row.row, [disclosure, steps])
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+
+        // 2. Flat layout with reply text + bottom 4-button action bar must still fail closed.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = tree.buildFlatCardRow(command: "echo first")
+            let window = tree.buildFlatWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            XCTAssertEqual(transcript.layout, .flat)
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card in flat layout")
+            }
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+            let actionBar = makeResponseActionBar(tree)
+            tree.setChildren(row.row, [reply, actionBar])
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+    }
+
+    // MARK: - First-Review Audit Regression Cases (Stateful Reads, StaticText Descendants & Prompt Suffixes)
+
+    func testStatefulTopButtonIdentifierErrorCannotBeMaskedBySecondRead() throws {
+        let tree = MockAXTree()
+        let matcher = tree.makeMatcher()
+        let row = buildAllowOnceTableRow(tree, tool: "list projects")
+        let window = tree.buildTableWindow(listChildren: [row.row])
+        let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+        guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+            return XCTFail("Expected initial pending card")
+        }
+
+        let topButton = makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+        tree.setSequence(topButton, attribute: kAXIdentifierAttribute, responses: [
+            (.cannotComplete, nil),
+            (.success, "other-control" as CFString),
+        ])
+        let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成只读查询。")
+        tree.setChildren(row.message, [topButton, reply])
+
+        XCTAssertFalse(
+            matcher.previousRowIsRetired(prior, in: transcript),
+            "Transient identifier error on first read of top button must fail closed without a second read masking it"
+        )
+    }
+
+    func testStatefulTrailingActionBarChildrenErrorCannotBeMaskedBySecondRead() throws {
+        // 1. Action bar AXChildren fails transiently on read 1, then returns empty array on read 2 -> must fail closed.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card")
+            }
+
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+            let actionBar = makeResponseActionBar(tree)
+            tree.setSequence(actionBar, attribute: kAXChildrenAttribute, responses: [
+                (.cannotComplete, nil),
+                (.success, [] as CFArray),
+            ])
+            tree.setChildren(row.message, [reply, actionBar])
+
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Transient children error on first read of trailing action bar must fail closed without a second read masking it"
+            )
+        }
+
+        // 2. Stateful child identifier error inside 4-button action bar must also fail closed on first read.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card")
+            }
+
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+            let thumbUp = tree.makeElement(role: kAXButtonRole, identifier: "thumb-up-unselected", description: "Good response")
+            let thumbDown = tree.makeElement(role: kAXButtonRole, identifier: "thumb-down-unselected", description: "Bad response")
+            let copy = tree.makeElement(role: kAXButtonRole, identifier: "copy-button", description: "Copy response")
+            let more = tree.makeElement(role: kAXButtonRole, description: "More actions")
+            tree.setSequence(thumbUp, attribute: kAXIdentifierAttribute, responses: [
+                (.cannotComplete, nil),
+                (.success, "thumb-up-unselected" as CFString),
+            ])
+            let actionBar = tree.makeElement(role: kAXGroupRole, children: [thumbUp, thumbDown, copy, more])
+            tree.setChildren(row.message, [reply, actionBar])
+
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+
+        // 3. Control: a normal non-action-bar trailing AXGroup (e.g. summary text group) still retires cleanly.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card")
+            }
+
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。")
+            let trailingGroup = tree.makeElement(
+                role: kAXGroupRole,
+                children: [tree.makeElement(role: kAXStaticTextRole, value: "补充说明")]
+            )
+            tree.setChildren(row.message, [reply, trailingGroup])
+
+            XCTAssertTrue(matcher.previousRowIsRetired(prior, in: transcript))
+        }
+    }
+
+    func testResidualAuthControlsInsideStaticTextDescendantsAreBlockedWhileRealAXLinksPass() throws {
+        // 1. Top disclosure followed by non-empty StaticText containing prior.button as child -> must block.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card")
+            }
+
+            let disclosure = makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+            let poisonedReply = tree.makeElement(
+                role: kAXStaticTextRole,
+                value: "已完成只读查询。",
+                children: [prior.button]
+            )
+            tree.setChildren(row.message, [disclosure, poisonedReply])
+
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "StaticText containing prior.button as a descendant must block retirement"
+            )
+        }
+
+        // 2. Step-list StaticText containing prior.button, or nested AXLink -> prior.button, or waiting/auth child -> must block.
+        let poisonedSubtrees: [(String, (MockAXTree, CardIdentity) -> [AXUIElement])] = [
+            ("step-list StaticText with prior.button child", { tree, prior in
+                let disclosure = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                let stepLabel = tree.makeElement(role: kAXStaticTextRole, value: "SampleTool · 允许一次", children: [prior.button])
+                let inner = tree.makeElement(role: kAXGroupRole, children: [stepLabel])
+                let stepGroup = tree.makeElement(role: kAXGroupRole, children: [inner])
+                return [disclosure, stepGroup]
+            }),
+            ("reply StaticText -> AXLink -> prior.button", { tree, prior in
+                let disclosure = self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+                let poisonedLink = tree.makeElement(role: "AXLink", description: "查看详情", children: [prior.button])
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成，查看详情", children: [poisonedLink])
+                return [disclosure, reply]
+            }),
+            ("reply StaticText with residual auth button child (no top disclosure)", { tree, _ in
+                let authBtn = tree.makeElement(role: kAXButtonRole, identifier: "tab_stop_允许一次", description: "允许一次")
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。", children: [authBtn])
+                return [reply, self.makeResponseActionBar(tree)]
+            }),
+            ("reply StaticText with waiting marker child", { tree, _ in
+                let waiting = tree.makeElement(role: kAXStaticTextRole, value: "正在等待输入")
+                let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成回复。", children: [waiting])
+                return [self.makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起"), reply]
+            }),
+        ]
+
+        for (label, buildChildren) in poisonedSubtrees {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card for \(label)")
+            }
+            tree.setChildren(row.message, buildChildren(tree, prior))
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must block: \(label)")
+        }
+
+        // 3. Positive control: real AXStaticText containing a genuine leaf AXLink still retires cleanly.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card")
+            }
+
+            let disclosure = makeTopDisclosureButton(tree, description: "已完成步骤", value: "已收起")
+            let realLink = tree.makeElement(
+                role: "AXLink",
+                identifier: "https://example.test/doc",
+                description: "查看文档"
+            )
+            let replyWithLink = tree.makeElement(
+                role: kAXStaticTextRole,
+                value: "已完成查询，详见查看文档。",
+                children: [realLink]
+            )
+            let actionBar = makeResponseActionBar(tree)
+            tree.setChildren(row.message, [disclosure, replyWithLink, actionBar])
+
+            XCTAssertTrue(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Real AXStaticText with leaf AXLink child must remain allowed"
+            )
+        }
+    }
+
+    func testSuffixedAndPunctuationVariantAuthorizationPromptsAreRejectedDuringRetirement() throws {
+        let disallowedDescriptions = [
+            "要允许 Gemini 使用“list models”吗？, details",
+            "要允许 Gemini 使用“list models”吗？，详细信息",
+            "要允许 Gemini 使用\"list models\"吗?, details",
+            "要允许 Gemini 使用 list models 吗?",
+            "要运行“Issue Write”吗？, details",
+            "允许 Gemini 运行此命令吗？",
+            "允许运行此命令吗？, details",
+            "是否允许 Gemini 使用 gflow？",
+            "Allow Gemini to run Issue Write on your machine?, details",
+            "Allow Gemini to use list models?",
+            "Allow tool execution?, details",
+            "允许一次 (⌘↩)",
+            "Allow once · details",
+        ]
+
+        for description in disallowedDescriptions {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial pending card for \(description)")
+            }
+
+            let topButton = makeTopDisclosureButton(tree, description: description, value: "已收起")
+            let reply = tree.makeElement(role: kAXStaticTextRole, value: "已完成。")
+            tree.setChildren(row.message, [topButton, reply])
+
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Must reject authorization prompt/label description: \(description)"
+            )
+        }
+
+        // Confirm normal authorization card tool disclosure matcher was NOT loosened.
+        XCTAssertFalse(CardMatcher.isZhToolDisclosurePrompt("要允许 Gemini 使用“list models”吗？, details"))
+        XCTAssertTrue(CardMatcher.isZhToolDisclosurePrompt("要允许 Gemini 使用“list models”吗？"))
+    }
+
+    // MARK: - Second-Review Audit Regression Cases (Flat Isolation & TextArea/TextField Descendants)
+
+    func testFlatLayoutEmptyStaticTextAndHeadingChildrenDoNotCreateCompletionEvidence() throws {
+        // Case A: flat row replaced by empty AXStaticText whose child is non-empty AXStaticText("Details").
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = tree.buildFlatCardRow(command: "echo flat-a")
+            let window = tree.buildFlatWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            XCTAssertEqual(transcript.layout, .flat)
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial flat pending card (Case A)")
+            }
+
+            let childDetail = tree.makeElement(role: kAXStaticTextRole, value: "Details")
+            let emptyText = tree.makeElement(role: kAXStaticTextRole, value: "", children: [childDetail])
+            tree.setChildren(row.row, [emptyText])
+
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected .clear for flat Case A")
+            }
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Flat retirement must not treat children of empty AXStaticText as completion evidence"
+            )
+        }
+
+        // Case B: flat row replaced by empty AXHeading whose child is non-empty AXStaticText("Details").
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = tree.buildFlatCardRow(command: "echo flat-b")
+            let window = tree.buildFlatWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            XCTAssertEqual(transcript.layout, .flat)
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial flat pending card (Case B)")
+            }
+
+            let childDetail = tree.makeElement(role: kAXStaticTextRole, value: "Details")
+            let emptyHeading = tree.makeElement(role: kAXHeadingRole, description: "", children: [childDetail])
+            tree.setChildren(row.row, [emptyHeading])
+
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected .clear for flat Case B")
+            }
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Flat retirement must not treat children of empty AXHeading as completion evidence"
+            )
+        }
+    }
+
+    func testTableTextAreaAndTextFieldDescendantsBlockResidualAuthButtonAndPreserveMarkdownAttachment() throws {
+        // 1. Exact second-review repros: AXTextArea and AXTextField containing prior.button must block.
+        for textRole in [kAXTextAreaRole, kAXTextFieldRole] {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial table pending card (\(textRole))")
+            }
+
+            let disclosure = makeTopDisclosureButton(tree, description: "正在运行", value: "已收起")
+            let steps = makeStepListGroup(tree, entries: ["SampleTool：List projects", "SampleTool · 允许一次"])
+            let poisonedTextControl = tree.makeElement(role: textRole, value: "", children: [prior.button])
+            let trailingGroup = tree.makeElement(role: kAXGroupRole, children: [poisonedTextControl])
+            tree.setChildren(row.message, [disclosure, steps, trailingGroup])
+
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected .clear (\(textRole))")
+            }
+            XCTAssertFalse(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "\(textRole) containing prior.button as descendant must block table retirement"
+            )
+        }
+
+        // 2. Additional table negative checks: attachment alone cannot prove completion;
+        //    poisoned attachment, non-attachment AXUnknown, and read error must block.
+        let negativeCases: [(String, (MockAXTree, CardIdentity) -> [AXUIElement])] = [
+            ("empty AXTextArea with AXTextAttachment alone provides no completion evidence", { tree, _ in
+                let attachment = tree.makeElement(role: kAXUnknownRole, subrole: "AXTextAttachment")
+                let area = tree.makeElement(role: kAXTextAreaRole, value: "", children: [attachment])
+                return [tree.makeElement(role: kAXGroupRole, children: [area])]
+            }),
+            ("object-replacement AXTextArea with AXTextAttachment alone provides no completion evidence", { tree, _ in
+                let attachment = tree.makeElement(role: kAXUnknownRole, subrole: "AXTextAttachment")
+                let area = tree.makeElement(role: kAXTextAreaRole, value: "\u{FFFC}", children: [attachment])
+                return [tree.makeElement(role: kAXGroupRole, children: [area])]
+            }),
+            ("AXTextArea -> AXTextAttachment -> prior.button", { tree, prior in
+                let poisonedAttachment = tree.makeElement(
+                    role: kAXUnknownRole,
+                    subrole: "AXTextAttachment",
+                    children: [prior.button]
+                )
+                let area = tree.makeElement(role: kAXTextAreaRole, value: "", children: [poisonedAttachment])
+                return [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    tree.makeElement(role: kAXGroupRole, children: [area]),
+                ]
+            }),
+            ("AXTextArea -> AXUnknown without AXTextAttachment subrole", { tree, _ in
+                let unknown = tree.makeElement(role: kAXUnknownRole)
+                let area = tree.makeElement(role: kAXTextAreaRole, value: "", children: [unknown])
+                return [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    tree.makeElement(role: kAXGroupRole, children: [area]),
+                ]
+            }),
+            ("AXTextArea children read error fails closed", { tree, _ in
+                let area = tree.makeElement(role: kAXTextAreaRole, value: "")
+                tree.setSequence(area, attribute: kAXChildrenAttribute, responses: [
+                    (.cannotComplete, nil),
+                    (.success, [] as CFArray),
+                ])
+                return [
+                    self.makeTopDisclosureButton(tree, description: "已完成", value: "已收起"),
+                    self.makeStepListGroup(tree, entries: ["步骤完成"]),
+                    tree.makeElement(role: kAXGroupRole, children: [area]),
+                ]
+            }),
+        ]
+
+        for (label, buildChildren) in negativeCases {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected pending card for \(label)")
+            }
+            tree.setChildren(row.message, buildChildren(tree, prior))
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected .clear for \(label)")
+            }
+            XCTAssertFalse(matcher.previousRowIsRetired(prior, in: transcript), "Must block: \(label)")
+        }
+
+        // 3. Positive control: real Markdown table attachment AXTextArea -> AXUnknown(AXSubrole="AXTextAttachment")
+        //    alongside completed reply content retires cleanly.
+        do {
+            let tree = MockAXTree()
+            let matcher = tree.makeMatcher()
+            let row = buildAllowOnceTableRow(tree, tool: "list projects")
+            let window = tree.buildTableWindow(listChildren: [row.row])
+            let transcript = try XCTUnwrap(matcher.transcript(in: window.window))
+            guard case .pending(let prior, _, _, _) = matcher.scan(transcript) else {
+                return XCTFail("Expected initial table pending card")
+            }
+
+            let disclosure = makeTopDisclosureButton(tree, description: "已完成表格输出。", value: "已收起")
+            let steps = makeStepListGroup(tree, entries: ["SampleTool：List projects", "SampleTool · 允许一次"])
+            let introArea = tree.makeElement(role: kAXTextAreaRole, value: "查询结果汇总如下：")
+            let attachment = tree.makeElement(role: kAXUnknownRole, subrole: "AXTextAttachment")
+            let attachmentArea = tree.makeElement(role: kAXTextAreaRole, value: "\u{FFFC}", children: [attachment])
+            let markdownGroup = tree.makeElement(role: kAXGroupRole, children: [introArea, attachmentArea])
+            let actionBar = makeResponseActionBar(tree)
+            tree.setChildren(row.message, [disclosure, steps, markdownGroup, actionBar])
+
+            guard case .clear = matcher.scan(transcript) else {
+                return XCTFail("Expected .clear for Markdown table attachment reply")
+            }
+            XCTAssertTrue(
+                matcher.previousRowIsRetired(prior, in: transcript),
+                "Real AXTextArea -> AXUnknown(AXTextAttachment) Markdown table reply must remain compatible"
+            )
+        }
+    }
 }
