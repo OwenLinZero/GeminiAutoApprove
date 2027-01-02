@@ -423,10 +423,24 @@ struct CardMatcher {
         case completedContent
     }
 
-    private enum TableResponseActionBarMatch {
+    private enum SafeStaticTextChildrenResult {
+        case safe
         case activeOrMounted
+        case unknown
+    }
+
+    private enum TableStepDisclosureMatch {
+        case matched(siblingNodesVisited: Int)
+        case activeOrMounted
+        case unknown
+    }
+
+    private enum TableResponseActionBarMatch {
         case matched(childCount: Int)
-        case notMatched
+        case completedButtons(childCount: Int)
+        case notActionBar(children: [(element: AXUIElement, preReadRole: String?)])
+        case activeOrMounted
+        case unknown
     }
 
     private struct MatchedButtonCandidate {
@@ -633,40 +647,89 @@ struct CardMatcher {
 
         var visited = 0
         var hasCompletedContent = false
-        var stack: [(element: AXUIElement, depth: Int, topIndex: Int?)] = topNodes.enumerated().reversed().map {
-            ($0.element, 1, $0.offset)
-        }
+        var stack: [(element: AXUIElement, depth: Int, topIndex: Int?, preReadRole: String?)] = topNodes
+            .enumerated()
+            .reversed()
+            .map { ($0.element, 1, $0.offset, nil) }
 
-        while let (node, depth, topIndex) = stack.popLast() {
+        while let (node, depth, topIndex, preReadRole) = stack.popLast() {
             if node == previous.card || node == previous.button {
                 return .activeOrMounted
             }
             visited += 1
             if visited > maxNodes { return .unknown }
-            guard let role = ax.role(node) else { return .unknown }
+            guard let role = preReadRole ?? ax.role(node) else { return .unknown }
 
             // Only skip verified table-layout native controls; they never count as completion evidence.
             if layout == .table, depth == 1, let topIndex {
-                if topIndex == 0, role == kAXButtonRole,
-                   isVerifiedTableStepDisclosureButton(
-                       node,
-                       topNodes: topNodes,
-                       previous: previous,
-                       maxDepth: maxDepth,
-                       maxNodes: maxNodes
-                   ) {
-                    continue
+                if topIndex == 0, role == kAXButtonRole {
+                    switch ax.textRead(node, kAXIdentifierAttribute) {
+                    case .value(let id):
+                        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            return .unknown
+                        }
+                        if labels.isAuthorizationIdentifier(id) {
+                            return .activeOrMounted
+                        }
+                        guard let buttonChildren = ax.children(node) else { return .unknown }
+                        if !buttonChildren.isEmpty {
+                            guard depth < maxDepth else { return .unknown }
+                            for child in buttonChildren.reversed() {
+                                stack.append((child, depth + 1, nil, nil))
+                            }
+                        }
+                        hasCompletedContent = true
+                        continue
+                    case .invalidType, .error:
+                        return .unknown
+                    case .noValue:
+                        switch matchVerifiedTableStepDisclosureButton(
+                            node,
+                            topNodes: topNodes,
+                            previous: previous,
+                            remainingNodeBudget: maxNodes - visited,
+                            maxDepth: maxDepth
+                        ) {
+                        case .activeOrMounted:
+                            return .activeOrMounted
+                        case .unknown:
+                            return .unknown
+                        case .matched(let siblingNodesVisited):
+                            visited += siblingNodesVisited
+                            if visited > maxNodes { return .unknown }
+                            hasCompletedContent = true
+                            if stack.last?.topIndex == 1 {
+                                stack.removeLast()
+                            }
+                            continue
+                        }
+                    }
                 }
                 if topIndex > 0, topIndex == topNodes.count - 1, role == kAXGroupRole {
-                    switch matchVerifiedTableResponseActionBar(node, previous: previous) {
+                    switch matchVerifiedTableResponseActionBar(
+                        node,
+                        previous: previous,
+                        remainingNodeBudget: maxNodes - visited
+                    ) {
                     case .activeOrMounted:
                         return .activeOrMounted
+                    case .unknown:
+                        return .unknown
                     case .matched(let childCount):
                         visited += childCount
                         if visited > maxNodes { return .unknown }
                         continue
-                    case .notMatched:
-                        break
+                    case .completedButtons(let childCount):
+                        visited += childCount
+                        if visited > maxNodes { return .unknown }
+                        hasCompletedContent = true
+                        continue
+                    case .notActionBar(let children):
+                        guard depth < maxDepth else { return .unknown }
+                        for child in children.reversed() {
+                            stack.append((child.element, depth + 1, nil, child.preReadRole))
+                        }
+                        continue
                     }
                 }
             }
@@ -675,7 +738,32 @@ struct CardMatcher {
                 switch role {
                 case kAXScrollBarRole, kAXSplitterRole:
                     continue
-                case kAXStaticTextRole, kAXTextAreaRole, kAXTextFieldRole:
+                case kAXStaticTextRole:
+                    guard case .value(let text) = ax.textRead(node, kAXValueAttribute) else {
+                        return .unknown
+                    }
+                    if text == labels.waiting {
+                        return .activeOrMounted
+                    }
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hasCompletedContent = true
+                    }
+                    guard let textChildren = ax.children(node) else { return .unknown }
+                    if !textChildren.isEmpty {
+                        guard depth < maxDepth else { return .unknown }
+                        for child in textChildren.reversed() {
+                            stack.append((child, depth + 1, nil, nil))
+                        }
+                    }
+                case "AXLink":
+                    guard let linkChildren = ax.children(node) else { return .unknown }
+                    if !linkChildren.isEmpty {
+                        guard depth < maxDepth else { return .unknown }
+                        for child in linkChildren.reversed() {
+                            stack.append((child, depth + 1, nil, nil))
+                        }
+                    }
+                case kAXTextAreaRole, kAXTextFieldRole:
                     guard case .value(let text) = ax.textRead(node, kAXValueAttribute) else {
                         return .unknown
                     }
@@ -693,6 +781,13 @@ struct CardMatcher {
                     if labels.isAuthorizationIdentifier(id) {
                         return .activeOrMounted
                     }
+                    guard let buttonChildren = ax.children(node) else { return .unknown }
+                    if !buttonChildren.isEmpty {
+                        guard depth < maxDepth else { return .unknown }
+                        for child in buttonChildren.reversed() {
+                            stack.append((child, depth + 1, nil, nil))
+                        }
+                    }
                     hasCompletedContent = true
                 case kAXHeadingRole:
                     let descRead = ax.textRead(node, kAXDescriptionAttribute)
@@ -700,6 +795,13 @@ struct CardMatcher {
                     if case .value(let desc) = descRead,
                        !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         hasCompletedContent = true
+                    }
+                    guard let headingChildren = ax.children(node) else { return .unknown }
+                    if !headingChildren.isEmpty {
+                        guard depth < maxDepth else { return .unknown }
+                        for child in headingChildren.reversed() {
+                            stack.append((child, depth + 1, nil, nil))
+                        }
                     }
                 default:
                     continue
@@ -710,7 +812,7 @@ struct CardMatcher {
             guard depth < maxDepth else { return .unknown }
             guard let children = ax.strictChildren(node) else { return .unknown }
             for child in children.reversed() {
-                stack.append((child, depth + 1, nil))
+                stack.append((child, depth + 1, nil, nil))
             }
         }
 
@@ -721,87 +823,206 @@ struct CardMatcher {
         read == .noValue || read == .error(.attributeUnsupported)
     }
 
-    private func isVerifiedTableStepDisclosureButton(
+    private static let retirementLabelSeparators: Set<Character> = [
+        ",", "，", ";", "；", "(", "（", "[", "【", "·", ":", "：", "|", "/", "-", "—", "–", "?", "？", "!",
+    ]
+
+    private func isDisallowedRetirementDisclosureDescription(_ description: String) -> Bool {
+        let normalized = description
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return true }
+        if normalized.contains(labels.waiting)
+            || labels.isAuthorizationLabel(normalized)
+            || Self.isZhToolDisclosurePrompt(normalized) {
+            return true
+        }
+        if let leading = normalized.split(whereSeparator: { Self.retirementLabelSeparators.contains($0) }).first {
+            let trimmedLeading = leading.trimmingCharacters(in: .whitespacesAndNewlines)
+            if labels.isAuthorizationLabel(trimmedLeading) {
+                return true
+            }
+        }
+        if normalized.hasPrefix("要允许")
+            || normalized.hasPrefix("是否允许")
+            || normalized.hasPrefix("允许 Gemini")
+            || normalized.hasPrefix("允许Gemini")
+            || normalized.hasPrefix("要运行")
+            || normalized.hasPrefix("是否运行")
+            || normalized.contains("允许 Gemini")
+            || normalized.contains("允许Gemini")
+            || ((normalized.hasPrefix("允许") || normalized.contains("要允许"))
+                && (normalized.contains("吗") || normalized.contains("?") || normalized.contains("？"))) {
+            return true
+        }
+        let lower = normalized.lowercased()
+        if lower.hasPrefix("allow gemini")
+            || lower.contains("allow gemini to ")
+            || lower.hasPrefix("do you want to allow")
+            || lower.hasPrefix("would you like to allow")
+            || ((lower.hasPrefix("allow ") || lower.hasPrefix("run "))
+                && (lower.contains("?") || lower.contains("？"))) {
+            return true
+        }
+        return false
+    }
+
+    private func inspectSafeTableStaticTextChildren(
+        _ textNode: AXUIElement,
+        depth: Int,
+        previous: CardIdentity,
+        visited: inout Int,
+        maxDepth: Int,
+        maxNodes: Int
+    ) -> SafeStaticTextChildrenResult {
+        guard let initialChildren = ax.children(textNode) else { return .unknown }
+        if initialChildren.isEmpty { return .safe }
+        guard depth < maxDepth else { return .unknown }
+
+        var stack: [(element: AXUIElement, depth: Int)] = initialChildren.reversed().map { ($0, depth + 1) }
+        while let (child, childDepth) = stack.popLast() {
+            if child == previous.card || child == previous.button {
+                return .activeOrMounted
+            }
+            visited += 1
+            if visited > maxNodes { return .unknown }
+            guard let role = ax.role(child) else { return .unknown }
+            guard role == "AXLink" else {
+                return .unknown
+            }
+            guard let grandChildren = ax.children(child) else { return .unknown }
+            if !grandChildren.isEmpty {
+                guard childDepth < maxDepth else { return .unknown }
+                for grandChild in grandChildren.reversed() {
+                    stack.append((grandChild, childDepth + 1))
+                }
+            }
+        }
+        return .safe
+    }
+
+    private func matchVerifiedTableStepDisclosureButton(
         _ node: AXUIElement,
         topNodes: [AXUIElement],
         previous: CardIdentity,
-        maxDepth: Int,
-        maxNodes: Int
-    ) -> Bool {
+        remainingNodeBudget: Int,
+        maxDepth: Int
+    ) -> TableStepDisclosureMatch {
         guard topNodes.count >= 2,
-              ax.textRead(node, kAXIdentifierAttribute) == .noValue,
-              isUnsetTextAttribute(ax.textRead(node, kAXTitleAttribute)),
-              ax.children(node)?.isEmpty == true else {
-            return false
+              isUnsetTextAttribute(ax.textRead(node, kAXTitleAttribute)) else {
+            return .unknown
         }
+        guard let buttonChildren = ax.children(node) else { return .unknown }
+        if buttonChildren.contains(where: { $0 == previous.card || $0 == previous.button }) {
+            return .activeOrMounted
+        }
+        guard buttonChildren.isEmpty else { return .unknown }
         guard case .value(let value) = ax.textRead(node, kAXValueAttribute),
               value == "已收起" || value == "已展开" else {
-            return false
+            return .unknown
         }
         guard case .value(let description) = ax.textRead(node, kAXDescriptionAttribute) else {
-            return false
+            return .unknown
         }
         let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed.utf8.count <= 200,
               !trimmed.contains(where: \.isNewline),
-              trimmed != labels.waiting,
-              !labels.isAuthorizationLabel(trimmed),
-              !Self.isZhToolDisclosurePrompt(trimmed) else {
-            return false
+              !isDisallowedRetirementDisclosureDescription(trimmed) else {
+            return .unknown
         }
 
         let nextSibling = topNodes[1]
-        guard nextSibling != previous.card,
-              nextSibling != previous.button,
+        if nextSibling == previous.card || nextSibling == previous.button {
+            return .activeOrMounted
+        }
+        var siblingVisited = 1
+        guard siblingVisited <= remainingNodeBudget,
               let nextRole = ax.role(nextSibling) else {
-            return false
+            return .unknown
         }
         if nextRole == kAXStaticTextRole {
-            guard case .value(let text) = ax.textRead(nextSibling, kAXValueAttribute),
-                  text != labels.waiting,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
+            guard case .value(let text) = ax.textRead(nextSibling, kAXValueAttribute) else {
+                return .unknown
             }
-            return true
+            if text == labels.waiting {
+                return .activeOrMounted
+            }
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .unknown
+            }
+            switch inspectSafeTableStaticTextChildren(
+                nextSibling,
+                depth: 1,
+                previous: previous,
+                visited: &siblingVisited,
+                maxDepth: maxDepth,
+                maxNodes: remainingNodeBudget
+            ) {
+            case .safe:
+                return .matched(siblingNodesVisited: siblingVisited)
+            case .activeOrMounted:
+                return .activeOrMounted
+            case .unknown:
+                return .unknown
+            }
         }
         if nextRole == kAXGroupRole {
-            return isVerifiedTableStepListGroup(
+            return inspectVerifiedTableStepListGroup(
                 nextSibling,
                 previous: previous,
+                visited: &siblingVisited,
                 maxDepth: maxDepth,
-                maxNodes: maxNodes
+                maxNodes: remainingNodeBudget
             )
         }
-        return false
+        return .unknown
     }
 
-    private func isVerifiedTableStepListGroup(
+    private func inspectVerifiedTableStepListGroup(
         _ group: AXUIElement,
         previous: CardIdentity,
+        visited: inout Int,
         maxDepth: Int,
         maxNodes: Int
-    ) -> Bool {
+    ) -> TableStepDisclosureMatch {
         guard let initialChildren = ax.strictChildren(group), !initialChildren.isEmpty else {
-            return false
+            return .unknown
         }
-        var visited = 0
         var hasStepText = false
         var stack: [(element: AXUIElement, depth: Int)] = initialChildren.reversed().map { ($0, 2) }
 
         while let (node, depth) = stack.popLast() {
             if node == previous.card || node == previous.button {
-                return false
+                return .activeOrMounted
             }
             visited += 1
-            if visited > maxNodes { return false }
-            guard let role = ax.role(node) else { return false }
+            if visited > maxNodes { return .unknown }
+            guard let role = ax.role(node) else { return .unknown }
 
             switch role {
             case kAXStaticTextRole:
-                guard case .value(let text) = ax.textRead(node, kAXValueAttribute),
-                      text != labels.waiting else {
-                    return false
+                guard case .value(let text) = ax.textRead(node, kAXValueAttribute) else {
+                    return .unknown
+                }
+                if text == labels.waiting {
+                    return .activeOrMounted
+                }
+                switch inspectSafeTableStaticTextChildren(
+                    node,
+                    depth: depth,
+                    previous: previous,
+                    visited: &visited,
+                    maxDepth: maxDepth,
+                    maxNodes: maxNodes
+                ) {
+                case .safe:
+                    break
+                case .activeOrMounted:
+                    return .activeOrMounted
+                case .unknown:
+                    return .unknown
                 }
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     hasStepText = true
@@ -810,35 +1031,85 @@ struct CardMatcher {
                 guard depth < maxDepth,
                       let children = ax.strictChildren(node),
                       !children.isEmpty else {
-                    return false
+                    return .unknown
                 }
                 for child in children.reversed() {
                     stack.append((child, depth + 1))
                 }
             default:
-                return false
+                return .unknown
             }
         }
-        return hasStepText
+        return hasStepText ? .matched(siblingNodesVisited: visited) : .unknown
     }
 
     private func matchVerifiedTableResponseActionBar(
         _ group: AXUIElement,
-        previous: CardIdentity
+        previous: CardIdentity,
+        remainingNodeBudget: Int
     ) -> TableResponseActionBarMatch {
-        guard ax.textRead(group, kAXIdentifierAttribute) == .noValue,
-              let children = ax.strictChildren(group),
-              children.count == 4 else {
-            return .notMatched
+        let groupID = ax.textRead(group, kAXIdentifierAttribute)
+        if groupID.isTransientError || groupID == .invalidType {
+            return .unknown
+        }
+        guard let children = ax.strictChildren(group) else {
+            return .unknown
+        }
+        guard groupID == .noValue, children.count == 4 else {
+            return .notActionBar(children: children.map { ($0, nil) })
         }
         if children.contains(where: { $0 == previous.card || $0 == previous.button }) {
             return .activeOrMounted
         }
+        guard children.count <= remainingNodeBudget else {
+            return .unknown
+        }
+        var childRoles: [String] = []
+        childRoles.reserveCapacity(4)
         for child in children {
-            guard ax.role(child) == kAXButtonRole,
-                  ax.children(child)?.isEmpty == true else {
-                return .notMatched
+            guard let childRole = ax.role(child) else {
+                return .unknown
             }
+            childRoles.append(childRole)
+        }
+        guard childRoles.allSatisfy({ $0 == kAXButtonRole }) else {
+            return .notActionBar(children: zip(children, childRoles).map { ($0, Optional($1)) })
+        }
+        for child in children {
+            guard let buttonChildren = ax.children(child) else {
+                return .unknown
+            }
+            if buttonChildren.contains(where: { $0 == previous.card || $0 == previous.button }) {
+                return .activeOrMounted
+            }
+            guard buttonChildren.isEmpty else {
+                return .unknown
+            }
+        }
+        var idReads: [AXTextRead] = []
+        idReads.reserveCapacity(4)
+        for child in children {
+            let idRead = ax.textRead(child, kAXIdentifierAttribute)
+            switch idRead {
+            case .value(let id):
+                guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .unknown
+                }
+                if labels.isAuthorizationIdentifier(id) {
+                    return .activeOrMounted
+                }
+            case .noValue:
+                break
+            case .invalidType, .error:
+                return .unknown
+            }
+            idReads.append(idRead)
+        }
+        if idReads.allSatisfy({
+            if case .value = $0 { return true }
+            return false
+        }) {
+            return .completedButtons(childCount: children.count)
         }
         let verifiedSiblings: [(index: Int, id: String, description: String)] = [
             (0, "thumb-up-unselected", "Good response"),
@@ -846,18 +1117,17 @@ struct CardMatcher {
             (2, "copy-button", "Copy response"),
         ]
         for expected in verifiedSiblings {
-            let button = children[expected.index]
-            guard ax.textRead(button, kAXIdentifierAttribute) == .value(expected.id),
-                  ax.textRead(button, kAXDescriptionAttribute) == .value(expected.description) else {
-                return .notMatched
+            guard idReads[expected.index] == .value(expected.id),
+                  ax.textRead(children[expected.index], kAXDescriptionAttribute) == .value(expected.description) else {
+                return .unknown
             }
         }
         let moreActions = children[3]
-        guard ax.textRead(moreActions, kAXIdentifierAttribute) == .noValue,
+        guard idReads[3] == .noValue,
               ax.textRead(moreActions, kAXDescriptionAttribute) == .value("More actions"),
               isUnsetTextAttribute(ax.textRead(moreActions, kAXValueAttribute)),
               isUnsetTextAttribute(ax.textRead(moreActions, kAXTitleAttribute)) else {
-            return .notMatched
+            return .unknown
         }
         return .matched(childCount: children.count)
     }
